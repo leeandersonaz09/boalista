@@ -1,0 +1,65 @@
+{
+  "expo": {
+    "name": "BoaLista",
+    "slug": "boalista-clone",
+    "version": "2.6.3",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "scheme": "boalista",
+    "icon": "./assets/icon.png",
+    "splash": {
+      "image": "./assets/splash.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#15803D"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.boalista.mobile",
+      "infoPlist": {
+        "NSCameraUsageDescription": "BoaLista usa a câmera para escanear códigos de barras EAN-13 dos produtos.",
+        "NSLocationWhenInUseUsageDescription": "BoaLista usa sua localização para ordenar supermercados pela distância."
+      }
+    },
+    "android": {
+      "package": "com.boalista.mobile",
+      "versionCode": 11,
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/icon.png",
+        "backgroundColor": "#15803D"
+      },
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.ACCESS_COARSE_LOCATION",
+        "android.permission.RECORD_AUDIO"
+      ]
+    },
+    "web": {
+      "bundler": "metro",
+      "favicon": "./assets/icon.png"
+    },
+    "plugins": [
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "BoaLista usa a câmera para escanear códigos de barras de produtos."
+        }
+      ],
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "BoaLista usa sua localização para encontrar supermercados próximos."
+        }
+      ],
+      "expo-sqlite",
+      "expo-font",
+      "./plugins/withCleartextTraffic"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "136a9f3f-b1ab-4d07-85bb-49f95db933d4"
+      }
+    },
+    "owner": "leeandersonaz09"
+  }
+}

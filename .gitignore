@@ -1,0 +1,36 @@
+# Dependencies & Expo / Web builds
+node_modules/
+.expo/
+dist/
+web-build/
+
+# Native build folders & local toolchains
+android/
+ios/
+.android_sdk/
+.gradle_cache/
+.gradle_tmp/
+
+# Signing credentials, keystores & environment secrets
+credentials/
+credentials.json
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+.env
+.env.*
+
+# Compiled binaries / packages
+*.apk
+*.aab
+*.ipa
+
+# Large extracted local SQLite database
+assets/db/boalista_original.db
+
+# OS & logs
+.DS_Store
+Thumbs.db
+*.log

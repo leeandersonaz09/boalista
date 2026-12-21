@@ -1,0 +1,907 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { transformSync } from '@babel/core';
+
+const require = createRequire(import.meta.url);
+
+// Loader CJS em memória via Babel para testar os módulos reais de src/ no Node
+const cache = new Map();
+function loadSrcModule(relPath) {
+  const absPath = path.resolve(relPath);
+  if (cache.has(absPath)) return cache.get(absPath).exports;
+  if (absPath.endsWith('.json')) {
+    const data = JSON.parse(fs.readFileSync(absPath, 'utf8'));
+    cache.set(absPath, { exports: data });
+    return data;
+  }
+  const code = fs.readFileSync(absPath, 'utf8');
+  const compiled = transformSync(code, {
+    filename: absPath,
+    presets: ['babel-preset-expo'],
+    plugins: [['@babel/plugin-transform-modules-commonjs']],
+  }).code;
+  const mod = { exports: {} };
+  cache.set(absPath, mod);
+  const localRequire = (spec) => {
+    if (spec === 'react-native') {
+      return { Platform: { OS: 'node' } };
+    }
+    if (spec === 'expo-file-system') {
+      return {
+        cacheDirectory: '/tmp/',
+        EncodingType: { Base64: 'base64', UTF8: 'utf8' },
+        writeAsStringAsync: async () => {},
+        getInfoAsync: async () => ({ exists: true, size: 1024 }),
+      };
+    }
+    if (spec === 'expo-sharing') {
+      return { isAvailableAsync: async () => false, shareAsync: async () => {} };
+    }
+    if (spec === '@react-native-async-storage/async-storage') {
+      const mem = new Map();
+      return {
+        default: {
+          getItem: async (k) => mem.get(k) || null,
+          setItem: async (k, v) => mem.set(k, v),
+        },
+      };
+    }
+    if (spec.startsWith('.')) {
+      let resolved = path.resolve(path.dirname(absPath), spec);
+      if (!fs.existsSync(resolved) && fs.existsSync(resolved + '.js')) {
+        resolved += '.js';
+      }
+      return loadSrcModule(resolved);
+    }
+    return require(spec);
+  };
+  const fn = new Function('require', 'module', 'exports', compiled);
+  fn(localRequire, mod, mod.exports);
+  return mod.exports;
+}
+
+const {
+  hashBarcodeBoaLista,
+  validateEAN13,
+  generateVisualBarcodePattern,
+} = loadSrcModule('src/utils/barcodeCrypto.js');
+
+const {
+  createInitialAppState,
+  getCatalogMeta,
+  findProductByBarcode,
+  searchProducts,
+  getProductDetails,
+  compareShopListAcrossStores,
+  getDeals,
+  getCoupons,
+  getInvoices,
+  getInventory,
+  enrichStore,
+  getAvailableCities,
+} = loadSrcModule('src/services/catalogEngine.js');
+
+const {
+  validateAccessKeyMod11,
+  parseInvoiceCodeInput,
+  parseSefazNfceHtml,
+  enrichInvoiceWithSefazAndCatalog,
+} = loadSrcModule('src/services/invoiceService.js');
+
+const {
+  generateInvoicesExcelBase64,
+  generateInvoicesCsv,
+  generateInvoicesHtmlReport,
+  buildInventoryWorkbook,
+  generateInventoryExcelBase64,
+  generateInventoryCsv,
+  generateInventoryHtmlReport,
+  generateShopListExcelBase64,
+  generateShopListCsv,
+  generateShopListHtmlReport,
+} = loadSrcModule('src/services/excelExportService.js');
+
+const {
+  resolveBahiaCoordinates,
+  normalizeSefazStoreName,
+  extractCsrfTokenFromHtml,
+  parseSefazBaProductsJson,
+  aggregateLowestPrices,
+  buildSearchCacheKey,
+  LocalCacheManager,
+  parseCosmosProductHtml,
+  formatSmartProductName,
+} = loadSrcModule('src/services/sefazBaService.js');
+
+const {
+  haversineMeters,
+  normalizeBrazilianState,
+  inferStoreGroupId,
+  cityToSlug,
+  formatStoreFullAddress,
+  buildGoogleMapsUrl,
+  buildWazeUrl,
+} = loadSrcModule('src/services/locationService.js');
+
+const {
+  RETAIL_PROVIDERS,
+  FLYER_RETAILERS,
+  CUPONOMIA_SOURCES,
+  getProvidersForLocation,
+  getFlyersForLocation,
+  parseRetailHtmlOrJson,
+  parseVtexCatalogItems,
+  parseTiendeoFlyerHtml,
+  parseCuponomiaHtml,
+  parseGpaSearchJson,
+  parseMosaicoComparatorHtml,
+  parseOpenPricesJson,
+  buildGoogleShoppingUrl,
+} = loadSrcModule('src/services/scraperService.js');
+
+const meta = getCatalogMeta();
+assert.equal(meta.totalApkProducts, 28231, 'Deve conter 28.231 produtos do APK');
+assert.equal(meta.totalApkCategories, 116, 'Deve conter 116 categorias do APK');
+
+const state = createInitialAppState();
+
+// Teste 1: Validação de HMAC-MD5 exatamente igual ao APK
+assert.equal(hashBarcodeBoaLista('7894900011517'), 'nvh8NH4q8P/VcAsTdv03vQ==');
+const barcodeChecks = [
+  ['7894900011517', 4661, 'Coca-Cola 2L'],
+  ['7891000053508', 230, 'Nescau'],
+  ['7891000100103', 1141, 'Moça'],
+  ['7891149010509', 7, 'Brahma'],
+  ['7898080640017', 89380, 'ITALAC'],
+  ['7891910000197', 477, 'União'],
+  ['7891000315507', 679, 'Nescafé'],
+  ['7894900010015', 86, 'Coca-Cola Lata'],
+];
+
+for (const [ean, expectedId, expectedSub] of barcodeChecks) {
+  const eanValidation = validateEAN13(ean);
+  assert.equal(eanValidation.valid, true, `EAN ${ean} deve ter dígito verificador válido`);
+  const found = findProductByBarcode(state, ean);
+  assert.ok(found.product, `EAN ${ean} deve localizar produto no APK`);
+  assert.equal(found.product.id, expectedId);
+  assert.equal(found.matchSource, 'apk-hmac-md5');
+  assert.ok(found.product.name.includes(expectedSub));
+}
+
+// Teste 2: Padrão visual EAN-13
+const pattern = generateVisualBarcodePattern('7894900011517');
+assert.equal(pattern.bits.length, 95);
+
+// Teste 3: Busca textual multi-termo e filtro por categoria nos 28.231 produtos
+const searchArroz = searchProducts(state, { query: 'arroz tio joao 5', limit: 10 });
+assert.ok(searchArroz.total >= 1);
+assert.ok(searchArroz.items.some((p) => p.id === 639));
+
+const searchBebidas = searchProducts(state, { categoryId: 9, limit: 20 });
+assert.ok(searchBebidas.total > 100);
+
+// Teste 4: Detalhes do produto e comparação de lista
+const cocaDetails = getProductDetails(state, 4661, 'price');
+assert.ok(cocaDetails.prices.length >= 8);
+assert.equal(cocaDetails.prices[0].isLowest, true);
+
+const comp = compareShopListAcrossStores(state, 1);
+assert.ok(comp.storeRankings.length >= 4);
+assert.ok(comp.splitBasket.total > 0);
+
+// Teste 5: Geolocalização, Haversine e Classificação de Redes
+assert.equal(normalizeBrazilianState('Bahia'), 'BA');
+assert.equal(normalizeBrazilianState('São Paulo'), 'SP');
+assert.equal(inferStoreGroupId('Assaí Atacadista Paralela'), 'assai');
+assert.equal(inferStoreGroupId('Atakarejo Iguatemi'), 'atakarejo');
+assert.equal(inferStoreGroupId('Total Atacado Brotas'), 'total_atacado');
+
+const distSalvador = haversineMeters(-12.9794, -38.4631, -12.9893, -38.4925);
+assert.ok(distSalvador > 3000 && distSalvador < 4000, 'Distância em Salvador deve ser ~3.3km');
+
+const cities = getAvailableCities(state);
+assert.ok(cities.includes('Salvador - BA'));
+assert.ok(cities.includes('Juazeiro - BA'));
+
+// Teste 6: Seleção de provedores VTEX e encartes por estado (sem Mercado Livre 403)
+assert.ok(RETAIL_PROVIDERS.length >= 17, 'Deve possuir >= 17 provedores varejistas');
+assert.ok(FLYER_RETAILERS.length >= 12, 'Deve possuir >= 12 redes de encartes');
+assert.ok(CUPONOMIA_SOURCES.length >= 5, 'Deve possuir fontes Cuponomia');
+
+assert.equal(cityToSlug('São Paulo'), 'sao-paulo');
+assert.equal(cityToSlug('Lauro de Freitas - BA'), 'lauro-de-freitas');
+assert.equal(inferStoreGroupId('RedeMix Pituba'), 'redemix');
+assert.equal(inferStoreGroupId('Novo Mix Itapuã'), 'novo_mix');
+assert.equal(inferStoreGroupId('Perini Graça'), 'perini');
+assert.equal(inferStoreGroupId('Total Atacado Águas Claras'), 'total_atacado');
+assert.equal(inferStoreGroupId('Atakarejo Calçada'), 'atakarejo');
+
+const baProviders = getProvidersForLocation('BA', 6).map((p) => p.id);
+assert.ok(baProviders.includes('gbarbosa'));
+assert.ok(baProviders.includes('mercantil'));
+assert.ok(baProviders.includes('hiperideal'));
+assert.ok(baProviders.includes('atacadao'));
+
+const spProviders = getProvidersForLocation('SP', 6).map((p) => p.id);
+assert.ok(spProviders.includes('savegnago'));
+assert.ok(spProviders.includes('covabra'));
+
+const scProviders = getProvidersForLocation('SC', 6).map((p) => p.id);
+assert.ok(scProviders.includes('bistek'));
+assert.ok(scProviders.includes('angeloni'));
+
+const baFlyers = getFlyersForLocation('BA').map((f) => f.id);
+assert.ok(baFlyers.slice(0, 4).includes('total_atacado'));
+assert.ok(baFlyers.slice(0, 4).includes('atakarejo'));
+assert.ok(baFlyers.slice(0, 4).includes('assai'));
+
+// Teste 7: Ofertas e cupons filtrados para Salvador - BA
+const dealsSalvador = getDeals(state, { city: 'Salvador - BA' });
+assert.ok(dealsSalvador.some((d) => d.store.city === 'Salvador'));
+assert.ok(dealsSalvador.some((d) => d.store.groupId === 'total_atacado'));
+
+const couponsSalvador = getCoupons(state, { stateFilter: 'BA', city: 'Salvador' });
+assert.ok(couponsSalvador.length >= 6);
+assert.ok(couponsSalvador.some((c) => c.groupId === 'total_atacado'));
+assert.ok(couponsSalvador.some((c) => c.groupId === 'atakarejo'));
+
+// Teste 8: Parser HTML/JSON-LD e VTEX JSON (com fotos, marca e promoTag)
+const sampleHtml = `
+  <html><head>
+    <script type="application/ld+json">
+      {"@type":"Product","name":"Café Pilão 500g","brand":"Pilão","image":"https://img.exemplo/p.jpg","offers":{"price":"16.90","highPrice":"21.50"}}
+    </script>
+  </head></html>
+`;
+const parsedHtml = parseRetailHtmlOrJson(sampleHtml, 'https://exemplo.com.br');
+assert.equal(parsedHtml[0].price, 16.9);
+assert.equal(parsedHtml[0].originalValue, 21.5);
+assert.equal(parsedHtml[0].imageUrl, 'https://img.exemplo/p.jpg');
+
+const parsedVtex = parseVtexCatalogItems([
+  {
+    productName: 'Refrigerante Coca-Cola 2L',
+    brand: 'Coca-Cola',
+    linkText: 'coca-cola-2l',
+    items: [
+      {
+        ean: '7894900011517',
+        images: [{ imageUrl: 'https://cdn.vtex.com/coca.jpg' }],
+        sellers: [
+          {
+            commertialOffer: {
+              Price: 8.99,
+              ListPrice: 11.99,
+              Teasers: [{ Name: 'Leve 3 Pague 2' }],
+            },
+          },
+        ],
+      },
+    ],
+  },
+]);
+assert.equal(parsedVtex.length, 1);
+assert.equal(parsedVtex[0].barcode, '7894900011517');
+assert.equal(parsedVtex[0].price, 8.99);
+assert.equal(parsedVtex[0].originalPrice, 11.99);
+assert.equal(parsedVtex[0].imageUrl, 'https://cdn.vtex.com/coca.jpg');
+assert.equal(parsedVtex[0].brand, 'Coca-Cola');
+assert.equal(parsedVtex[0].promoTag, 'Leve 3 Pague 2');
+
+// Teste 9: Parser Tiendeo __NEXT_DATA__ (Total Atacado / Atakarejo / Assaí)
+const sampleTiendeoHtml = `
+  <html><body>
+    <script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+      props: {
+        pageProps: {
+          apiResources: {
+            flyerGibsData: {
+              flyerGibs: [
+                {
+                  id: 1,
+                  title: 'Leite em Pó Molico 280g',
+                  retailerName: 'Total Atacado',
+                  publication_url: '/salvador/catalogos/123',
+                  image: 'https://cdn.tiendeo.com/molico.webp',
+                  discount: 18,
+                  flyer: { end_date: '2026-11-25' },
+                  settings: {
+                    price: 'R$ 19.90',
+                    price_extended: { digits: '19.90' },
+                    starting_price: { digits: '24.20' },
+                    brand: 'Molico',
+                  },
+                },
+                {
+                  id: 2,
+                  title: 'Arroz Parboilizado 5kg',
+                  retailerName: 'Atakarejo',
+                  image: 'https://cdn.tiendeo.com/arroz.webp',
+                  flyer: { end_date: '2026-11-22' },
+                  settings: { price_extended: { digits: '23.49' } },
+                },
+              ],
+            },
+          },
+        },
+      },
+    })}</script>
+  </body></html>
+`;
+const parsedTiendeo = parseTiendeoFlyerHtml(sampleTiendeoHtml, 'Salvador', 'BA');
+assert.equal(parsedTiendeo.offers.length, 2);
+assert.equal(parsedTiendeo.offers[0].groupId, 'total_atacado');
+assert.equal(parsedTiendeo.offers[0].price, 19.9);
+assert.equal(parsedTiendeo.offers[0].originalValue, 24.2);
+assert.equal(parsedTiendeo.offers[0].promoTag, '-18% Encarte');
+assert.equal(parsedTiendeo.offers[0].validUntil, '2026-11-25');
+assert.equal(parsedTiendeo.offers[1].groupId, 'atakarejo');
+
+// Teste 10: Parser Cuponomia HTML
+const sampleCuponomia = `
+  <div class="item">
+    <h3 class="js-itemTitle">Cupom Carrefour concede 15% OFF no mercado online</h3>
+    <span data-code="MERCADO15">MERCADO15</span>
+  </div>
+`;
+const parsedCoupons = parseCuponomiaHtml(sampleCuponomia, 'Carrefour', 'carrefour', 'https://www.cuponomia.com.br/desconto/carrefour');
+assert.equal(parsedCoupons.length, 1);
+assert.equal(parsedCoupons[0].discountLabel, '15% OFF');
+assert.equal(parsedCoupons[0].code, 'MERCADO15');
+assert.equal(parsedCoupons[0].groupId, 'carrefour');
+
+// Teste 11: Novos parsers v2.4.0 (GPA Linx, Buscapé/Zoom, Open Prices BR, Google Shopping URL & Novas Lojas)
+assert.ok(RETAIL_PROVIDERS.length >= 19, 'Deve possuir >= 19 provedores varejistas');
+assert.equal(inferStoreGroupId('Amazon Brasil'), 'amazon');
+assert.equal(inferStoreGroupId('Magazine Luiza'), 'magalu');
+assert.equal(inferStoreGroupId('Casas Bahia'), 'casas_bahia');
+assert.equal(inferStoreGroupId('Super Muffato'), 'super_muffato');
+assert.equal(inferStoreGroupId('Festval'), 'festval');
+
+const parsedGpa = parseGpaSearchJson({
+  products: [
+    {
+      name: 'Arroz Agulhinha CAMIL 5kg',
+      price: 32.99,
+      priceFrom: 38.9,
+      brand: 'CAMIL',
+      productImages: ['/img/uploads/arroz.jpg'],
+      urlDetails: 'https://www.paodeacucar.com/produto/123',
+      ean: '7896006711111',
+    },
+  ],
+});
+assert.equal(parsedGpa.length, 1);
+assert.equal(parsedGpa[0].price, 32.99);
+assert.equal(parsedGpa[0].originalValue, 38.9);
+assert.equal(parsedGpa[0].imageUrl, 'https://static.paodeacucar.com/img/uploads/arroz.jpg');
+assert.equal(parsedGpa[0].brand, 'CAMIL');
+assert.equal(parsedGpa[0].productUrl, 'https://www.paodeacucar.com/produto/123');
+
+const sampleMosaicoHtml = `
+  <html><body>
+    <script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+      props: {
+        initialReduxState: {
+          hits: {
+            hits: [
+              {
+                name: 'Café em Pó Pilão 500g',
+                price: 39.61,
+                url: '/lead?oid=1554140859',
+                image: 'https://image.zst.com.br/cafe.jpg',
+                bestOffer: { merchantName: 'Magazine Luiza' },
+                cashback: { cashbackValue: 0.4 },
+              },
+              {
+                name: 'Arroz Branco Tio João 5kg',
+                price: 29.9,
+                loweringPercentage: 15,
+                url: '/arroz-tio-joao',
+                bestOffer: { merchantName: 'Amazon' },
+              },
+            ],
+          },
+        },
+      },
+    })}</script>
+  </body></html>
+`;
+const parsedBuscape = parseMosaicoComparatorHtml(sampleMosaicoHtml, 'buscape');
+assert.equal(parsedBuscape.length, 2);
+assert.equal(parsedBuscape[0].groupId, 'magalu');
+assert.equal(parsedBuscape[0].promoTag, 'Cashback R$ 0,40');
+assert.equal(parsedBuscape[0].productUrl, 'https://www.buscape.com.br/lead?oid=1554140859');
+assert.equal(parsedBuscape[1].groupId, 'amazon');
+assert.equal(parsedBuscape[1].promoTag, '-15% Queda');
+
+const parsedOpenPrices = parseOpenPricesJson({
+  items: [
+    {
+      price: 4.79,
+      price_without_discount: 5.49,
+      price_is_discounted: true,
+      currency: 'BRL',
+      date: '2026-10-01',
+      product_code: '7898080640017',
+      product: { product_name: 'Leite Italac Integral 1L', code: '7898080640017' },
+      location: { osm_name: 'Assaí Atacadista Paralela', osm_address_city: 'Salvador' },
+    },
+  ],
+});
+assert.equal(parsedOpenPrices.length, 1);
+assert.equal(parsedOpenPrices[0].groupId, 'assai');
+assert.equal(parsedOpenPrices[0].city, 'Salvador');
+assert.equal(parsedOpenPrices[0].price, 4.79);
+
+const gShopUrl = buildGoogleShoppingUrl('Café Pilão 500g', 'Salvador - BA');
+assert.ok(gShopUrl.startsWith('https://www.google.com.br/search?tbm=shop&'));
+assert.ok(gShopUrl.includes('Salvador'));
+
+// Teste 12: Notas Fiscais (Módulo 11, QR Code NFC-e/SAT, Barras, SEFAZ HTML + CAPTCHA e Exportação Excel .xlsx / CSV)
+function withValidDv(prefix43) {
+  let s = 0;
+  let w = 2;
+  for (let i = 42; i >= 0; i--) {
+    s += Number(prefix43[i]) * w;
+    w = w === 9 ? 2 : w + 1;
+  }
+  const r = s % 11;
+  const dv = r < 2 ? 0 : 11 - r;
+  return prefix43 + String(dv);
+}
+const keyBaValid = withValidDv('2926110605722300017165001000012345100000001');
+assert.equal(validateAccessKeyMod11(keyBaValid), true, 'Chave NFC-e BA válida deve passar Módulo 11');
+const tamperedDigit = String((Number(keyBaValid[43]) + 1) % 10);
+assert.equal(validateAccessKeyMod11(keyBaValid.slice(0, 43) + tamperedDigit), false, 'Chave adulterada deve falhar Módulo 11');
+
+const qrV2 = parseInvoiceCodeInput(`https://nfe.sefaz.ba.gov.br/servicos/nfce/qrcode.aspx?p=${keyBaValid}|2|1|1|ABCDEF123456`);
+assert.equal(qrV2.ok, true);
+assert.equal(qrV2.format, 'nfce_qr_v2');
+assert.equal(qrV2.parsedKey.state, 'BA');
+assert.equal(qrV2.parsedKey.modelLabel, 'NFC-e');
+assert.equal(qrV2.parsedKey.number, '12345');
+assert.equal(qrV2.totalValue, null);
+
+const qrV2Cont = parseInvoiceCodeInput(`https://nfe.sefaz.ba.gov.br/servicos/nfce/qrcode.aspx?p=${keyBaValid}|2|1|20|149.90|74734d|1|HASH`);
+assert.equal(qrV2Cont.ok, true);
+assert.equal(qrV2Cont.totalValue, 149.9);
+assert.equal(qrV2Cont.issueDate, '20/11/2026');
+
+const satKey = withValidDv('3526110605722300017159000123456000000998812');
+const satQr = parseInvoiceCodeInput(`${satKey}|20261120183045|89.50|12345678900|SIGBASE64`);
+assert.equal(satQr.ok, true);
+assert.equal(satQr.format, 'sat_cfe_qr');
+assert.equal(satQr.parsedKey.state, 'SP');
+assert.equal(satQr.parsedKey.modelLabel, 'CF-e SAT');
+assert.equal(satQr.issueDate, '20/11/2026');
+assert.equal(satQr.issueTime, '18:30:45');
+assert.equal(satQr.totalValue, 89.5);
+
+const barOnly = parseInvoiceCodeInput(`${keyBaValid.slice(0, 4)} ${keyBaValid.slice(4)}`);
+assert.equal(barOnly.ok, true);
+assert.equal(barOnly.format, 'barcode_44');
+assert.equal(barOnly.accessKey, keyBaValid);
+
+const sefazSampleHtml = `
+  <html><body>
+    <div id="u20" class="txtTopo">ASSAI ATACADISTA PARALELA</div>
+    <div class="text">CNPJ: 06.057.223/0001-71</div>
+    <div id="infos">Emissão: 20/11/2026 18:15:22</div>
+    <table id="tabResult">
+      <tr id="Item + 1">
+        <td><span class="txtTit">ARROZ TIO JOAO 5KG</span><span class="RCod">(Código: 7896006711111)</span><span class="Rqtd">Qtde.: 2</span><span class="RUN">UN: UN</span><span class="RvlUnit">Vl. Unit.: 27,90</span></td>
+        <td><span class="valor">55,80</span></td>
+      </tr>
+      <tr id="Item + 2">
+        <td><span class="txtTit">CAFE PILAO 500G</span><span class="RCod">(Código: 7891000315507)</span><span class="Rqtd">Qtde.: 1</span><span class="RUN">UN: UN</span><span class="RvlUnit">Vl. Unit.: 17,90</span></td>
+        <td><span class="valor">17,90</span></td>
+      </tr>
+    </table>
+    <div id="totalNota">
+      <div>Qtd. total de itens:<span class="totalNumb">2</span></div>
+      <div>Descontos R$:<span class="totalNumb">3,70</span></div>
+      <div>Valor a pagar R$:<span class="totalNumb txtMax">70,00</span></div>
+      <div>Forma de pagamento<label class="tx">Pix</label></div>
+    </div>
+  </body></html>
+`;
+const parsedSefaz = parseSefazNfceHtml(sefazSampleHtml);
+assert.equal(parsedSefaz.ok, true);
+assert.equal(parsedSefaz.storeName, 'ASSAI ATACADISTA PARALELA');
+assert.equal(parsedSefaz.totalValue, 70);
+assert.equal(parsedSefaz.discountValue, 3.7);
+assert.equal(parsedSefaz.paymentMethod, 'Pix');
+assert.equal(parsedSefaz.items.length, 2);
+assert.equal(parsedSefaz.items[0].total, 55.8);
+
+const captchaHtml = '<html><body><div class="g-recaptcha"></div>Validar Captcha</body></html>';
+const blockedSefaz = parseSefazNfceHtml(captchaHtml);
+assert.equal(blockedSefaz.ok, false);
+assert.equal(blockedSefaz.blocked, true);
+
+const sampleInvoices = [
+  {
+    id: 'nf_1',
+    accessKey: keyBaValid,
+    model: 'NFC-e',
+    number: '12345',
+    series: '1',
+    storeName: 'Assaí Atacadista Paralela',
+    cnpj: '06.057.223/0001-71',
+    groupId: 'assai',
+    city: 'Salvador',
+    state: 'BA',
+    issueDate: '20/11/2026',
+    issueTime: '18:15:22',
+    totalValue: 70.0,
+    subtotalValue: 73.7,
+    discountValue: 3.7,
+    paymentMethod: 'Pix',
+    category: 'Atacarejo',
+    itemsCount: 2,
+    items: parsedSefaz.items,
+    sourceStatus: 'sefaz_ok',
+    createdAt: Date.now(),
+  },
+  {
+    id: 'nf_2',
+    accessKey: satKey,
+    model: 'CF-e SAT',
+    number: '123456',
+    series: '0',
+    storeName: 'Total Atacado Brotas',
+    cnpj: '11.222.333/0001-44',
+    groupId: 'total_atacado',
+    city: 'Salvador',
+    state: 'BA',
+    issueDate: '19/11/2026',
+    issueTime: '10:05:00',
+    totalValue: 130.0,
+    subtotalValue: 130.0,
+    discountValue: 0,
+    paymentMethod: 'Cartão Crédito',
+    category: 'Atacarejo',
+    itemsCount: 4,
+    items: [],
+    sourceStatus: 'offline_key',
+    createdAt: Date.now() - 1000,
+  },
+];
+
+const invSummary = getInvoices({ ...state, invoices: sampleInvoices }, { monthFilter: '11/2026' });
+assert.equal(invSummary.count, 2);
+assert.equal(invSummary.totalSpent, 200);
+assert.equal(invSummary.totalDiscount, 3.7);
+assert.equal(invSummary.totalItems, 6);
+assert.ok(invSummary.availableMonths.includes('11/2026'));
+
+const XLSX = require('xlsx');
+const excelOut = generateInvoicesExcelBase64(sampleInvoices, 'boalista_teste');
+assert.ok(excelOut.filename.endsWith('.xlsx'));
+const wbRead = XLSX.read(excelOut.base64, { type: 'base64' });
+assert.deepEqual(wbRead.SheetNames, ['Notas Fiscais', 'Itens das Notas', 'Resumo por Loja']);
+const sheet1Json = XLSX.utils.sheet_to_json(wbRead.Sheets['Notas Fiscais'], { header: 1 });
+assert.equal(sheet1Json[1][3], 'Assaí Atacadista Paralela');
+assert.equal(sheet1Json[3][0], 'TOTAL');
+assert.equal(sheet1Json[3][13], 200);
+const sheet2Json = XLSX.utils.sheet_to_json(wbRead.Sheets['Itens das Notas'], { header: 1 });
+assert.equal(sheet2Json.length, 5); // header + 2 items (nf_1) + 1 resumo (nf_2) + TOTAL row
+assert.equal(sheet2Json[sheet2Json.length - 1][0], 'TOTAL');
+assert.equal(wbRead.Sheets['Notas Fiscais'].Q2.t, 's', 'Chave de acesso no .xlsx deve ser salva como texto sem notação científica');
+
+const invReportHtml = generateInvoicesHtmlReport(sampleInvoices);
+assert.ok(invReportHtml.includes('Assaí Atacadista Paralela') && invReportHtml.includes('Relatório de Notas Fiscais'));
+
+const csvOut = generateInvoicesCsv(sampleInvoices);
+assert.ok(csvOut.startsWith('\uFEFF'));
+assert.ok(csvOut.includes('Assaí Atacadista Paralela'));
+assert.ok(csvOut.includes('200,00') || csvOut.includes('70,00'));
+
+// Teste 13: SEFAZ-BA Preço da Hora, Cosmos Bluesoft, Cache TTL, Price Aggregator, Estoque & Busca por EAN
+const salvadorCoords = resolveBahiaCoordinates({ city: 'Salvador - BA' });
+assert.equal(salvadorCoords.codmun, 2927408);
+assert.ok(salvadorCoords.latitude < -12 && salvadorCoords.longitude < -38);
+const feiraCoords = resolveBahiaCoordinates({ city: 'Feira de Santana' });
+assert.equal(feiraCoords.codmun, 2910800);
+
+const csrfExtracted = extractCsrfTokenFromHtml('<input id="validate" type="hidden" data-id="TOKEN_ABC_123" />');
+assert.equal(csrfExtracted, 'TOKEN_ABC_123');
+const csrfExtractedAlt = extractCsrfTokenFromHtml('<div data-id="TOKEN_XYZ_999" id="validate"></div>');
+assert.equal(csrfExtractedAlt, 'TOKEN_XYZ_999');
+
+const sefazSampleResponse = {
+  codigo: 80,
+  totalRegistros: 3,
+  resultado: [
+    {
+      produto: {
+        precoUnitario: 12.39,
+        precoBruto: 12.39,
+        gtin: 7891000100103,
+        descricao: 'LEITE CONDENSADO MOCA LATA 395G',
+        unidade: 'UN',
+        intervalo: 'há 3 horas',
+        foto: 'http://images.precodahora.ba.gov.br/default',
+      },
+      estabelecimento: {
+        nomeEstabelecimento: 'ATAKAREJO DISTRIBUIDOR DE ALIMENTOS E BEBIDAS S.A',
+        endLogradouro: 'AVENIDA TANCREDO NEVES',
+        bairro: 'PERNAMBUES',
+        municipio: 'SALVADOR',
+        uf: 'BA',
+        distancia: 4.73,
+      },
+    },
+    {
+      produto: {
+        precoUnitario: 7.99,
+        precoBruto: 9.49,
+        gtin: 7891000100103,
+        descricao: 'LEITE CONDENSADO MOCA LATA 395G',
+        unidade: 'UN',
+        desconto: 1.5,
+        intervalo: 'há 1 hora',
+        foto: 'https://api.precodahora.ba.gov.br/v1/images/7891000100103',
+      },
+      estabelecimento: {
+        nomeEstabelecimento: 'MERCADINHO COLIBRIS LTDA',
+        endLogradouro: 'RUA SILVEIRA MARTINS',
+        bairro: 'CABULA',
+        municipio: 'SALVADOR',
+        uf: 'BA',
+        distancia: 1.82,
+      },
+    },
+  ],
+};
+
+const parsedSefazOffers = parseSefazBaProductsJson(sefazSampleResponse, 'Salvador');
+assert.equal(parsedSefazOffers.length, 2);
+assert.equal(parsedSefazOffers[0].price, 7.99, 'SEFAZ-BA deve ordenar pelo menor preço');
+assert.equal(parsedSefazOffers[0].originalValue, 9.49);
+assert.equal(parsedSefazOffers[0].ean, '7891000100103');
+assert.equal(parsedSefazOffers[0].source, 'sefaz_ba');
+assert.equal(parsedSefazOffers[1].groupId, 'atakarejo');
+assert.equal(parsedSefazOffers[0].imageUrl, 'https://api.precodahora.ba.gov.br/v1/images/7891000100103');
+
+const agg = aggregateLowestPrices(parsedSefazOffers);
+assert.equal(agg.minPrice, 7.99);
+assert.equal(agg.maxPrice, 12.39);
+assert.equal(agg.ranked[0].isBestValue, true);
+assert.equal(agg.maxSavings, 4.4);
+assert.equal(agg.maxSavingsPct, 36);
+
+const cacheKey = buildSearchCacheKey({ eanOrQuery: '7891000100103', latitude: -12.9714, longitude: -38.5014, radiusKm: 15 });
+assert.ok(cacheKey.startsWith('CACHE_SEARCH_7891000100103'));
+await LocalCacheManager.set(cacheKey, { ok: true, value: 7.99 }, 5000, 100000);
+const cacheHit = await LocalCacheManager.get(cacheKey, 102000);
+assert.equal(cacheHit?.value, 7.99);
+const cacheExpired = await LocalCacheManager.get(cacheKey, 106000);
+assert.equal(cacheExpired, null, 'Cache TTL expirado deve retornar null');
+
+const cosmosHtmlSample = `
+  <html>
+    <head><title>Café Melitta Tradicional 500g - Cosmos</title></head>
+    <body>
+      <h1 class="page-header">Café Melitta Tradicional 500g</h1>
+      <img class="product-image" src="https://cdn-cosmos.bluesoft.com.br/products/7891021001946" />
+    </body>
+  </html>
+`;
+const parsedCosmos = parseCosmosProductHtml(cosmosHtmlSample, '7891021001946');
+assert.equal(parsedCosmos.name, 'Café Melitta Tradicional 500g');
+assert.equal(parsedCosmos.imageUrl, 'https://cdn-cosmos.bluesoft.com.br/products/7891021001946');
+assert.equal(formatSmartProductName('Café Product of 500g', 'Melitta', '500g'), 'MELITTA CAFÉ 500G');
+
+// Busca por código de barras direto na searchProducts
+const barSearch = searchProducts(state, { query: '7894900011517', limit: 10 });
+assert.ok(barSearch.total >= 1 && barSearch.items[0].id === 4661, 'searchProducts deve localizar produto por código EAN');
+
+// Dashboard e exportação de Estoque (Excel 2 abas, CSV UTF-8 BOM, HTML A4)
+const invState = getInventory(state);
+assert.ok(invState.totalItems >= 4);
+assert.ok(invState.totalUnits > 4);
+assert.ok(invState.totalValue > 50);
+
+const invExcel = generateInventoryExcelBase64(invState.items, 'estoque_teste');
+assert.ok(invExcel.filename.endsWith('.xlsx'));
+const wbInvRead = XLSX.read(invExcel.base64, { type: 'base64' });
+assert.deepEqual(wbInvRead.SheetNames, ['Estoque Produtos', 'Resumo por Categoria']);
+const invSheet1 = XLSX.utils.sheet_to_json(wbInvRead.Sheets['Estoque Produtos'], { header: 1 });
+assert.equal(invSheet1[invSheet1.length - 1][0], 'TOTAL');
+
+const invCsv = generateInventoryCsv(invState.items);
+assert.ok(invCsv.startsWith('\uFEFF'));
+assert.ok(invCsv.includes('7894900011517'));
+
+const invHtml = generateInventoryHtmlReport(invState.items);
+assert.ok(invHtml.includes('Estoque &amp; Catálogo EAN') || invHtml.includes('Estoque & Catálogo EAN'));
+
+// Teste 14 (v2.6.1): Endereço completo + links Waze / Google Maps nos produtos e estoque
+assert.ok(
+  invState.items.every((it) => Boolean(it.bestSefazAddress) && it.bestSefazAddress.includes('Salvador')),
+  'Todos os itens semente do estoque devem possuir endereço completo bestSefazAddress'
+);
+const enrichedSalvadorStore = enrichStore(state.stores.find((s) => s.city === 'Salvador'));
+assert.ok(
+  enrichedSalvadorStore.formattedAddress && enrichedSalvadorStore.formattedAddress.includes('Salvador - BA'),
+  'enrichStore deve preencher formattedAddress completo'
+);
+const sampleAddrFromOffer = formatStoreFullAddress(parsedSefazOffers[0]);
+assert.ok(
+  sampleAddrFromOffer.toUpperCase().includes('SILVEIRA MARTINS') &&
+    sampleAddrFromOffer.toUpperCase().includes('CABULA') &&
+    sampleAddrFromOffer.toUpperCase().includes('SALVADOR'),
+  'formatStoreFullAddress deve ler endereço completo da oferta SEFAZ-BA'
+);
+const sampleMapsUrl = buildGoogleMapsUrl({
+  storeName: 'Atakarejo Iguatemi',
+  address: 'Av. Antônio Carlos Magalhães, 3240, Caminho das Árvores, Salvador - BA',
+});
+assert.ok(
+  sampleMapsUrl.startsWith('https://www.google.com/maps/search/?api=1&query='),
+  'buildGoogleMapsUrl deve gerar URL oficial do Google Maps'
+);
+const sampleWazeUrl = buildWazeUrl({
+  storeName: 'Atakarejo Iguatemi',
+  address: 'Av. Antônio Carlos Magalhães, 3240, Caminho das Árvores, Salvador - BA',
+});
+assert.ok(
+  sampleWazeUrl.startsWith('https://waze.com/ul?') && sampleWazeUrl.includes('navigate=yes'),
+  'buildWazeUrl deve gerar deep link oficial do Waze com navigate=yes'
+);
+const sampleDealsWithAddr = getDeals(state, { city: 'Salvador' });
+assert.ok(
+  sampleDealsWithAddr.length > 0 && sampleDealsWithAddr[0].storeAddress.includes('Salvador'),
+  'getDeals deve expor storeAddress para cada produto clicável'
+);
+const sampleDetailsWithAddr = getProductDetails(state, sampleDealsWithAddr[0].productId);
+assert.ok(
+  sampleDetailsWithAddr.prices.length > 0 && Boolean(sampleDetailsWithAddr.prices[0].storeAddress),
+  'getProductDetails deve expor storeAddress em cada cotação'
+);
+
+// Teste 15 (v2.6.2): SEFAZ Abas HTML multi-layout + autopreenchimento de nota 44 dígitos (Atacadão Salvador)
+const abasSampleHtml = `
+  <html><body>
+    <table><tr><td><label>Nome / Razão Social</label><span class="linha">ATACADAO S.A.</span></td></tr></table>
+    <table class="toggle"><tr>
+      <td class="fixo-prod-serv-descricao"><span class="multiline">LEITE CONDENSADO MOCA 395G</span></td>
+      <td class="fixo-prod-serv-qtd"><span class="linha">2,0000</span></td>
+      <td class="fixo-prod-serv-uc"><span class="linha">UN</span></td>
+      <td class="fixo-prod-serv-vb"><span class="linha">15,98</span></td>
+    </tr></table>
+    <div id="Totais"><label>Valor Total da Nota Fiscal</label><span class="linha">15,98</span></div>
+  </body></html>
+`;
+const parsedAbas = parseSefazNfceHtml(abasSampleHtml);
+assert.equal(parsedAbas.ok, true);
+assert.equal(parsedAbas.storeName, 'ATACADAO S.A.');
+assert.equal(parsedAbas.items.length, 1);
+assert.equal(parsedAbas.totalValue, 15.98);
+
+const barAtacadao = parseInvoiceCodeInput('29261193209765055795655180000866661048579171');
+assert.equal(barAtacadao.ok, true);
+assert.equal(barAtacadao.parsedKey.modelLabel, 'NFC-e');
+assert.equal(barAtacadao.parsedKey.number, '86666');
+const offlineEnrichedInv = await enrichInvoiceWithSefazAndCatalog(
+  {
+    accessKey: barAtacadao.accessKey,
+    cnpj: barAtacadao.parsedKey.cnpjFormatted,
+    storeName: 'ATACADAO',
+    city: 'SALVADOR',
+    state: 'BA',
+    totalValue: 0,
+    items: [],
+  },
+  { city: 'Salvador', state: 'BA' },
+  state
+);
+assert.ok(offlineEnrichedInv.totalValue > 0 && offlineEnrichedInv.items.length >= 1, 'Nota 44 dígitos sem valor deve preencher itens e valor automaticamente');
+
+// Teste 16 (v2.6.3): Exportação sem truncamento (auto-fit .xlsx, CSV sem ="" com aspas, HTML A4 tfoot, Lista de Compras e timestamp único)
+const longProdName = 'Azeite de Oliva Extra Virgem Importado Prensado a Frio Garrafa Escura 500ml Especial';
+const longAddressWithCommas = 'Av. Antônio Carlos Magalhães, 3240, Sala 105, Caminho das Árvores, Salvador - BA, 41820-000';
+assert.ok(longProdName.length > 55 && longAddressWithCommas.length > 60);
+
+const longInventoryItems = [
+  {
+    barcode: '7891234567895',
+    name: longProdName,
+    brand: 'Gallo',
+    quantity: '500ml',
+    categories: 'Mercearia > Azeites',
+    stockQty: 2,
+    price: 39.9,
+    lowestSefazPrice: 34.5,
+    bestSefazStore: 'Atakarejo Iguatemi',
+    bestSefazAddress: longAddressWithCommas,
+    updatedAt: Date.now(),
+    notes: 'Lote especial, sem glúten',
+  },
+  {
+    barcode: '7894900011517',
+    name: 'Refrigerante Coca-Cola Original 2L',
+    brand: 'Coca-Cola',
+    quantity: '2L',
+    categories: 'Bebidas',
+    stockQty: 3,
+    price: 8.5,
+    lowestSefazPrice: 7.99,
+    bestSefazStore: 'Total Atacado Brotas',
+    bestSefazAddress: 'Av. Dom João VI, 1000, Brotas, Salvador - BA',
+    updatedAt: Date.now(),
+    notes: '',
+  },
+];
+
+const builtLongInvWb = buildInventoryWorkbook(longInventoryItems);
+const invWsCols = builtLongInvWb.workbook.Sheets['Estoque Produtos']['!cols'];
+assert.ok(invWsCols[1].wch > 50, `Coluna Produto deve auto-ajustar (>50), recebido: ${invWsCols[1].wch}`);
+assert.ok(invWsCols[10].wch > 50, `Coluna Endereço deve auto-ajustar (>50), recebido: ${invWsCols[10].wch}`);
+assert.ok(builtLongInvWb.workbook.Sheets['Estoque Produtos']['!rows'].length >= 4);
+
+const longInvCsv = generateInventoryCsv(longInventoryItems);
+assert.ok(!longInvCsv.includes('=""'), 'CSV não deve conter hack ="" que quebra em Google Sheets/mobile');
+assert.ok(longInvCsv.includes(`"${longAddressWithCommas}"`), 'CSV deve colocar aspas em campos com vírgula');
+assert.ok(longInvCsv.includes(longProdName) && longInvCsv.includes('TOTAL'));
+
+const longInvHtml = generateInventoryHtmlReport(longInventoryItems);
+assert.ok(longInvHtml.includes('name="viewport"') && longInvHtml.includes('break-inside: avoid') && longInvHtml.includes('<tfoot>') && longInvHtml.includes('TOTAL'));
+assert.ok(invReportHtml.includes('name="viewport"') && invReportHtml.includes('break-inside: avoid') && invReportHtml.includes('<tfoot>') && invReportHtml.includes('TOTAL'));
+
+const timestampPattern = /_\d{4}-\d{2}-\d{2}_\d{6}\.(xlsx|csv|html|json)$/;
+assert.ok(timestampPattern.test(excelOut.filename), `Nome do .xlsx de notas deve ter timestamp único: ${excelOut.filename}`);
+assert.ok(timestampPattern.test(invExcel.filename), `Nome do .xlsx de estoque deve ter timestamp único: ${invExcel.filename}`);
+
+const sampleShopList = {
+  id: 99,
+  name: 'Compras do Mês',
+  items: [
+    {
+      name: longProdName,
+      categoryName: 'Mercearia',
+      quantity: 2,
+      minPrice: 34.5,
+      bestStore: { groupName: 'Atakarejo Iguatemi' },
+      bestStoreAddress: longAddressWithCommas,
+    },
+    {
+      name: 'Café Pilão Tradicional 500g',
+      categoryName: 'Mercearia',
+      quantity: 1,
+      minPrice: 17.9,
+      bestStore: { groupName: 'Total Atacado' },
+      bestStoreAddress: 'Brotas, Salvador - BA',
+    },
+  ],
+};
+const shopListExcel = generateShopListExcelBase64(sampleShopList, 'lista_teste');
+assert.ok(timestampPattern.test(shopListExcel.filename), `Nome do .xlsx da lista deve ter timestamp único: ${shopListExcel.filename}`);
+const wbShopRead = XLSX.read(shopListExcel.base64, { type: 'base64' });
+const shopSheetJson = XLSX.utils.sheet_to_json(wbShopRead.Sheets[wbShopRead.SheetNames[0]], { header: 1 });
+assert.equal(shopSheetJson.length, 4); // header + 2 items + TOTAL
+assert.equal(shopSheetJson[3][0], 'TOTAL');
+assert.equal(shopSheetJson[3][4], 86.9);
+
+const shopListCsv = generateShopListCsv(sampleShopList);
+assert.ok(shopListCsv.startsWith('\uFEFF') && !shopListCsv.includes('=""') && shopListCsv.includes(longProdName) && shopListCsv.includes('86,90') && shopListCsv.includes('TOTAL'));
+
+const shopListHtml = generateShopListHtmlReport(sampleShopList);
+assert.ok(shopListHtml.includes('name="viewport"') && shopListHtml.includes('break-inside: avoid') && shopListHtml.includes('<tfoot>') && shopListHtml.includes('86,90'));
+
+console.log('ALL VERIFICATION CHECKS PASSED:', {
+  apkProducts: meta.totalApkProducts,
+  apkCategories: meta.totalApkCategories,
+  vtexProviders: RETAIL_PROVIDERS.length,
+  flyerRetailers: FLYER_RETAILERS.length,
+  baProviders,
+  salvadorDealsCount: dealsSalvador.length,
+  couponsCount: couponsSalvador.length,
+  invoiceExcelSheets: wbRead.SheetNames,
+  inventoryExcelSheets: wbInvRead.SheetNames,
+  sefazBaLowestSample: agg.minPrice,
+});

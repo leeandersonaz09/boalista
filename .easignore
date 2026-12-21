@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.expo/
+android/
+.gradle_cache/
+.gradle_tmp/
+assets/db/boalista_original.db
+*.apk
+credentials/
+credentials.json
+.android_sdk/

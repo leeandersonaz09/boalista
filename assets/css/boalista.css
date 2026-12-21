@@ -1,0 +1,26 @@
+body {
+    font-family: "Helvetica", "sans-serif";
+    font-size: 12px;
+    text-align: justify;
+}
+
+ul {
+    text-align:left;
+    margin-left: 15pt;
+    padding-left: 0;
+}
+
+P {
+    text-indent: 15pt;
+
+}
+
+h3, .h3{
+    color:#060;
+    font-family:Arial;
+    font-size:16px;
+    margin-top:0;
+    margin-right:0;
+    margin-bottom:10px;
+    margin-left:0;
+}
