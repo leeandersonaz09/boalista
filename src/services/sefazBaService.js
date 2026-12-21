@@ -9,6 +9,15 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { normalizeText } from './catalogEngine';
 import { inferStoreGroupId } from './locationService';
+import {
+  extractQuantityFromText,
+  cleanBrandLabel,
+  inferBrandFromProductName,
+  cleanCategoryLabel,
+  assessProductNameQuality,
+  selectBestProductName,
+  formatSmartProductName as formatSmartProductNameBase,
+} from '../utils/productNameUtils';
 
 const PRECODAHORA_BASE_URL = 'https://precodahora.ba.gov.br';
 const CACHE_STORAGE_KEY = 'BOALISTA_TTL_CACHE_V1';
@@ -614,22 +623,19 @@ export async function searchSefazBaPrecoDaHora({
 }
 
 /**
- * Formata nome do produto com clareza no padrão PT-BR (Marca + Nome + Peso), removendo ruído em inglês.
- * Portado do BarCode-Inventario (`app/scanner.tsx`).
+ * Re-exporta utilitários puros de higienização/seleção de nome de produto.
  */
-export function formatSmartProductName(rawName, brand = '', quantity = '') {
-  let finalName = String(rawName || '').toUpperCase();
-  const upperBrand = String(brand || '').toUpperCase().trim();
-  const upperQty = String(quantity || '').toUpperCase().trim();
+export {
+  extractQuantityFromText,
+  cleanBrandLabel,
+  inferBrandFromProductName,
+  cleanCategoryLabel,
+  assessProductNameQuality,
+  selectBestProductName,
+};
 
-  finalName = finalName.replace(/\b(PRODUCT|OF|BRAND|PACK|WEIGHT)\b/g, ' ');
-  if (upperBrand && !finalName.includes(upperBrand)) {
-    finalName = `${upperBrand} ${finalName}`;
-  }
-  if (upperQty && !finalName.includes(upperQty)) {
-    finalName = `${finalName} ${upperQty}`;
-  }
-  return finalName.replace(/\s+/g, ' ').trim();
+export function formatSmartProductName(rawName, brand = '', quantity = '') {
+  return formatSmartProductNameBase(rawName, brand, quantity);
 }
 
 /**
@@ -759,16 +765,21 @@ async function fetchUpcItemDbProduct(barcode) {
 }
 
 /**
- * Orquestrador paralelo de busca por código de barras (SEFAZ-BA + Cosmos + OpenFoodFacts +
- * OpenBeautyFacts + BarcodeMonster + UPCItemDB), retornando metadados PT-BR e o menor preço SEFAZ-BA.
+ * Orquestrador paralelo de busca por código de barras (SEFAZ-BA + Cosmos + Catálogo Local +
+ * OpenFoodFacts + OpenBeautyFacts + BarcodeMonster + UPCItemDB), selecionando a descrição
+ * mais completa/legível em PT-BR e preservando `sourceName` original imutável.
  */
-export async function lookupBarcodeMultiSource(rawBarcode, userLocation = null, { useCache = true } = {}) {
+export async function lookupBarcodeMultiSource(
+  rawBarcode,
+  userLocation = null,
+  { useCache = true, localCatalogName = '' } = {}
+) {
   const barcode = String(rawBarcode || '').replace(/\D/g, '');
   if (!/^\d{8,14}$/.test(barcode)) {
     return { ok: false, error: 'Código de barras inválido' };
   }
 
-  const metaCacheKey = `CACHE_META_EAN_${barcode}`;
+  const metaCacheKey = `CACHE_META_EAN_V2_${barcode}`;
   const [cachedMeta, sefazRes] = await Promise.all([
     useCache ? LocalCacheManager.get(metaCacheKey) : Promise.resolve(null),
     searchSefazBaPrecoDaHora({ ean: barcode, userLocation, useCache }),
@@ -790,65 +801,87 @@ export async function lookupBarcodeMultiSource(rawBarcode, userLocation = null, 
       fetchUpcItemDbProduct(barcode),
     ]);
 
-    let bestName = '';
+    const nameCandidates = [];
     let bestBrand = '';
     let bestImage = '';
     let bestQty = '';
     let bestCat = '';
 
-    // Prioridade 1: Cosmos Bluesoft (base brasileira mais completa)
+    // 1. Cosmos Bluesoft (base brasileira mais completa quando acessível)
     if (cosmosRes.status === 'fulfilled' && cosmosRes.value?.name) {
-      bestName = cosmosRes.value.name;
-      bestBrand = cosmosRes.value.brand || '';
+      nameCandidates.push({ name: cosmosRes.value.name, source: 'cosmos' });
+      bestBrand = cleanBrandLabel(cosmosRes.value.brand);
       bestImage = cosmosRes.value.imageUrl || '';
-      bestCat = cosmosRes.value.categories || '';
+      bestCat = cleanCategoryLabel(cosmosRes.value.categories);
       sourcesUsed.push('Cosmos Bluesoft');
     }
 
-    // Prioridade 2: SEFAZ-BA Sugestão / Nota Fiscal
-    const sefazName =
-      sefazRes?.suggestions?.[0]?.descricao ||
-      sefazRes?.offers?.[0]?.productName ||
-      '';
-    const sefazFoto =
-      sefazRes?.suggestions?.[0]?.foto ||
-      sefazRes?.offers?.[0]?.imageUrl ||
-      '';
-    if (!bestName && sefazName) {
-      bestName = sefazName;
-    }
-    if (!bestImage && sefazFoto) {
-      bestImage = sefazFoto;
+    // 2. Catálogo local embutido (28.231 itens curados do app)
+    if (localCatalogName && String(localCatalogName).trim()) {
+      nameCandidates.push({ name: String(localCatalogName).trim(), source: 'catalog_local' });
+      sourcesUsed.push('Catálogo Local');
     }
 
-    // Prioridade 3: OpenFoodFacts / OpenBeautyFacts / BarcodeMonster / UPCItemDB
+    // 3. TODAS as ofertas de SEFAZ-BA /produtos/ (geralmente muito mais completas que /sugestao/)
+    if (Array.isArray(sefazRes?.offers)) {
+      const seenDesc = new Set();
+      for (const off of sefazRes.offers) {
+        const desc = String(off?.productName || '').trim();
+        if (!desc) continue;
+        const key = normalizeText(desc);
+        if (seenDesc.has(key)) continue;
+        seenDesc.add(key);
+        nameCandidates.push({ name: desc, source: 'sefaz_produtos' });
+        if (!bestImage && off.imageUrl) bestImage = off.imageUrl;
+        if (!bestCat && off.ncmGroup) bestCat = cleanCategoryLabel(off.ncmGroup);
+      }
+    }
+
+    // 4. Sugestões de SEFAZ-BA /sugestao/ (com penalidade por costumarem vir truncadas em PDV)
+    if (Array.isArray(sefazRes?.suggestions)) {
+      for (const sug of sefazRes.suggestions) {
+        const desc = String(sug?.descricao || '').trim();
+        if (!desc) continue;
+        nameCandidates.push({ name: desc, source: 'sefaz_sugestao' });
+        if (!bestImage && sug.foto) bestImage = sug.foto;
+      }
+    }
+
+    // 5. OpenFoodFacts / OpenBeautyFacts / BarcodeMonster / UPCItemDB
     const fallbacks = [
-      { label: 'OpenFoodFacts', res: offRes },
-      { label: 'OpenBeautyFacts', res: obfRes },
-      { label: 'BarcodeMonster', res: monsterRes },
-      { label: 'UPCItemDB', res: upcRes },
+      { label: 'OpenFoodFacts', source: 'openfoodfacts', res: offRes },
+      { label: 'OpenBeautyFacts', source: 'openbeautyfacts', res: obfRes },
+      { label: 'BarcodeMonster', source: 'barcodemonster', res: monsterRes },
+      { label: 'UPCItemDB', source: 'upcitemdb', res: upcRes },
     ];
     for (const f of fallbacks) {
       if (f.res.status === 'fulfilled' && f.res.value?.name) {
         const p = f.res.value;
         sourcesUsed.push(f.label);
-        if (!bestName || (bestName.length < 10 && p.name.length > bestName.length + 10)) {
-          bestName = p.name;
-        }
-        if (!bestBrand && p.brand) bestBrand = p.brand;
+        nameCandidates.push({ name: p.name, source: f.source });
+        if (!bestBrand && p.brand) bestBrand = cleanBrandLabel(p.brand);
         if (!bestImage && p.imageUrl) bestImage = p.imageUrl;
-        if (!bestQty && p.quantity) bestQty = p.quantity;
-        if (!bestCat && p.categories) bestCat = p.categories;
+        if (!bestQty && p.quantity) bestQty = extractQuantityFromText(p.quantity);
+        if (!bestCat && p.categories) bestCat = cleanCategoryLabel(p.categories);
       }
     }
 
-    if (bestName) {
+    const picked = selectBestProductName(nameCandidates);
+    if (picked.bestName) {
+      const formattedName = formatSmartProductName(picked.bestName, bestBrand, bestQty);
+      const finalQty = extractQuantityFromText(bestQty) || extractQuantityFromText(formattedName);
+      const finalBrand = cleanBrandLabel(bestBrand) || inferBrandFromProductName(formattedName);
+      const finalQuality = assessProductNameQuality(formattedName);
+
       meta = {
         barcode,
-        name: formatSmartProductName(bestName, bestBrand, bestQty),
-        brand: bestBrand ? bestBrand.toUpperCase() : '',
-        quantity: bestQty || '',
-        categories: bestCat || '',
+        name: formattedName,
+        sourceName: picked.rawSourceName,
+        nameSource: picked.nameSource,
+        needsNameReview: finalQuality.isSuspicious,
+        brand: finalBrand,
+        quantity: finalQty,
+        categories: cleanCategoryLabel(bestCat) || '',
         imageUrl: bestImage || null,
         sourcesUsed,
       };
@@ -863,13 +896,27 @@ export async function lookupBarcodeMultiSource(rawBarcode, userLocation = null, 
     return { ok: false, error: 'Produto não encontrado nas bases online ou SEFAZ-BA.' };
   }
 
+  const resolvedName = meta?.name || lowestOffer?.productName || `Produto EAN ${barcode}`;
+  const resolvedSourceName = meta?.sourceName || lowestOffer?.productName || resolvedName;
+  const resolvedBrand =
+    cleanBrandLabel(meta?.brand) || inferBrandFromProductName(resolvedName);
+  const resolvedQty =
+    extractQuantityFromText(meta?.quantity) || extractQuantityFromText(resolvedName);
+  const resolvedCat =
+    cleanCategoryLabel(meta?.categories) ||
+    cleanCategoryLabel(lowestOffer?.ncmGroup) ||
+    'Supermercado';
+
   return {
     ok: true,
     barcode,
-    name: meta?.name || lowestOffer?.productName || `Produto EAN ${barcode}`,
-    brand: meta?.brand || '',
-    quantity: meta?.quantity || '',
-    categories: meta?.categories || lowestOffer?.ncmGroup || 'Supermercado',
+    name: resolvedName,
+    sourceName: resolvedSourceName,
+    nameSource: meta?.nameSource || (lowestOffer ? 'sefaz_produtos' : 'unknown'),
+    needsNameReview: Boolean(meta?.needsNameReview ?? assessProductNameQuality(resolvedName).isSuspicious),
+    brand: resolvedBrand,
+    quantity: resolvedQty,
+    categories: resolvedCat,
     imageUrl: meta?.imageUrl || lowestOffer?.imageUrl || null,
     price: lowestOffer?.price || 0,
     lowestSefazPrice: lowestOffer?.price || null,

@@ -11,6 +11,12 @@ import {
   buildSeedCoupons,
 } from '../data/seedData.js';
 import { hashBarcodeBoaLista, normalizeBarcode } from '../utils/barcodeCrypto.js';
+import {
+  extractQuantityFromText,
+  cleanBrandLabel,
+  inferBrandFromProductName,
+  cleanCategoryLabel,
+} from '../utils/productNameUtils.js';
 import { formatStoreFullAddress } from './locationService.js';
 
 export function normalizeText(str) {
@@ -184,6 +190,7 @@ export function buildSeedInventory(now = Date.now()) {
       id: 'inv_seed_1',
       barcode: '7894900011517',
       name: 'REFRIGERANTE COCA-COLA PET 2L',
+      sourceName: 'REFRIGERANTE COCA-COLA PET 2L',
       brand: 'COCA-COLA',
       quantity: '2L',
       categories: 'Bebidas',
@@ -203,6 +210,7 @@ export function buildSeedInventory(now = Date.now()) {
       id: 'inv_seed_2',
       barcode: '7891000315507',
       name: 'CAFE EM PO PILAO TRADICIONAL 500G',
+      sourceName: 'CAFE EM PO PILAO TRADICIONAL 500G',
       brand: 'PILAO',
       quantity: '500g',
       categories: 'Mercearia & Café',
@@ -222,6 +230,7 @@ export function buildSeedInventory(now = Date.now()) {
       id: 'inv_seed_3',
       barcode: '7898080640017',
       name: 'LEITE UHT INTEGRAL ITALAC 1L',
+      sourceName: 'LEITE UHT INTEGRAL ITALAC 1L',
       brand: 'ITALAC',
       quantity: '1L',
       categories: 'Laticínios',
@@ -241,6 +250,7 @@ export function buildSeedInventory(now = Date.now()) {
       id: 'inv_seed_4',
       barcode: '7891000100103',
       name: 'LEITE CONDENSADO MOCA LATA 395G',
+      sourceName: 'LEITE CONDENSADO MOCA LATA 395G',
       brand: 'NESTLE',
       quantity: '395g',
       categories: 'Mercearia & Doces',
@@ -261,7 +271,7 @@ export function buildSeedInventory(now = Date.now()) {
 
 export function createInitialAppState(now = Date.now()) {
   return {
-    version: 2,
+    version: 3,
     stores: SEED_STORES.map((s) => ({ ...s })),
     prices: buildSeedPrices(now),
     shoplists: buildSeedShopLists(now),
@@ -284,7 +294,23 @@ export function createInitialAppState(now = Date.now()) {
 
 export function resolveProduct(state, productId) {
   const fromApk = productById.get(productId);
-  if (fromApk) return fromApk;
+  if (fromApk) {
+    const override = fromApk.hashedBarcode
+      ? (state.customProducts || []).find((p) => p.hashedBarcode === fromApk.hashedBarcode)
+      : null;
+    if (override) {
+      return {
+        ...fromApk,
+        name: override.name,
+        sourceName: override.sourceName || fromApk.name,
+        normName: override.normName || normalizeText(override.name),
+        brand: override.brand || fromApk.brand,
+        imageUrl: override.imageUrl || fromApk.imageUrl,
+        barcode: override.barcode || fromApk.barcode,
+      };
+    }
+    return fromApk;
+  }
   const fromCustom = (state.customProducts || []).find((p) => p.id === productId);
   return fromCustom || null;
 }
@@ -403,8 +429,11 @@ export function searchProducts(
 
   const customList = (state.customProducts || []).map((p) => ({
     ...p,
-    normName: p.normName || normalizeText(p.name),
+    normName: normalizeText(p.name),
   }));
+  const customHashedBarcodes = new Set(
+    customList.map((p) => p.hashedBarcode).filter(Boolean)
+  );
 
   const matches = [];
   const seenIds = new Set();
@@ -424,10 +453,11 @@ export function searchProducts(
     }
   }
 
-  const scanSource = (source) => {
+  const scanSource = (source, isStaticApk = false) => {
     for (let i = 0; i < source.length; i++) {
       const p = source[i];
       if (seenIds.has(p.id)) continue;
+      if (isStaticApk && p.hashedBarcode && customHashedBarcodes.has(p.hashedBarcode)) continue;
       if (type !== null && type !== undefined && p.type !== type) continue;
       if (pricedSet && !pricedSet.has(p.id)) continue;
       if (catFilter && !catFilter.has(p.categoryId) && !catFilter.has(p.topCategoryId)) continue;
@@ -448,8 +478,8 @@ export function searchProducts(
     }
   };
 
-  scanSource(customList);
-  scanSource(indexedProducts);
+  scanSource(customList, false);
+  scanSource(indexedProducts, true);
 
   // Prioriza produtos que já possuem preços cadastrados quando há busca textual
   if (!isBarcodeQuery && (tokens.length > 0 || onlyWithPrices)) {
@@ -1039,15 +1069,52 @@ export function upsertInventoryItemSafely(inventory = [], itemInput = {}, now = 
   const priceNum = Number(itemInput?.price);
   const stockNum = Number(itemInput?.stockQty);
   const sefazPriceNum = Number(itemInput?.lowestSefazPrice);
+  const finalName = String(itemInput?.name || existing?.name || 'Produto').trim();
+  const explicitBrand = itemInput?.brand !== undefined ? String(itemInput.brand || '').trim() : undefined;
+  const cleanedBrand =
+    explicitBrand !== undefined
+      ? (cleanBrandLabel(explicitBrand) || explicitBrand)
+      : (cleanBrandLabel(existing?.brand || '') || String(existing?.brand || '').trim());
+  const finalBrand = cleanedBrand || inferBrandFromProductName(finalName);
+
+  const explicitQty = itemInput?.quantity !== undefined ? String(itemInput.quantity || '').trim() : undefined;
+  const validInputQty = explicitQty !== undefined ? (extractQuantityFromText(explicitQty) || explicitQty) : undefined;
+  const finalQty =
+    validInputQty !== undefined
+      ? (validInputQty || extractQuantityFromText(finalName))
+      : (extractQuantityFromText(existing?.quantity || '') || String(existing?.quantity || '').trim() || extractQuantityFromText(finalName));
+
+  const rawCat = String(itemInput?.categories ?? existing?.categories ?? 'Mercearia').trim();
+  const cleanedCat = cleanCategoryLabel(rawCat) || rawCat || 'Mercearia';
+  const nameEditedByUser = Boolean(
+    itemInput?.nameEditedByUser !== undefined
+      ? itemInput.nameEditedByUser
+      : existing
+        ? (itemInput?.name !== undefined && finalName !== existing.name ? true : existing.nameEditedByUser)
+        : false
+  );
+  const sourceName = String(
+    existing?.sourceName || itemInput?.sourceName || finalName
+  ).trim();
+  const nameSource = String(
+    itemInput?.nameSource || existing?.nameSource || (nameEditedByUser ? 'user' : 'manual')
+  );
+  const needsNameReview = nameEditedByUser
+    ? false
+    : Boolean(itemInput?.needsNameReview ?? existing?.needsNameReview ?? false);
 
   const record = {
     id: existing?.id || itemInput?.id || `inv_${now}_${Math.floor(Math.random() * 1000)}`,
     barcode: cleanBar || (itemInput?.barcode === '' && existing ? '' : existing?.barcode || ''),
-    name: String(itemInput?.name || existing?.name || 'Produto').trim(),
-    brand: String(itemInput?.brand ?? existing?.brand ?? '').trim(),
+    name: finalName,
+    sourceName,
+    nameEditedByUser,
+    nameSource,
+    needsNameReview,
+    brand: finalBrand,
     imageUrl: itemInput?.imageUrl !== undefined ? (itemInput.imageUrl || null) : (existing?.imageUrl || null),
-    quantity: String(itemInput?.quantity ?? existing?.quantity ?? '').trim(),
-    categories: String(itemInput?.categories ?? existing?.categories ?? 'Mercearia').trim(),
+    quantity: finalQty,
+    categories: cleanedCat,
     price: Number.isFinite(priceNum) && priceNum >= 0 ? Number(priceNum.toFixed(2)) : (existing?.price ?? 0),
     stockQty: Number.isFinite(stockNum) && stockNum >= 0 ? Math.round(stockNum) : (existing?.stockQty ?? 1),
     lowestSefazPrice:
@@ -1075,5 +1142,162 @@ export function upsertInventoryItemSafely(inventory = [], itemInput = {}, now = 
     updated: existingIdx >= 0,
     record,
     inventory: list,
+  };
+}
+
+/**
+ * Localiza um item no estoque cadastrado SEM código de barras cujo nome casa
+ * com o produto recém-escaneado/digitado (para oferecer vínculo em vez de duplicar).
+ */
+export function findUnbarcodedInventoryMatch(inventory = [], candidateName = '') {
+  const list = Array.isArray(inventory) ? inventory : [];
+  const normCand = normalizeText(candidateName);
+  if (!normCand || normCand.length < 3) return null;
+
+  const stopWords = new Set(['de', 'da', 'do', 'das', 'dos', 'com', 'sem', 'para', 'por', 'tipo', 'sabor', 'un', 'ml', 'pet']);
+  const candTokens = new Set(
+    normCand.split(/[^a-z0-9]+/).filter((t) => t.length >= 2 && !stopWords.has(t))
+  );
+
+  for (const it of list) {
+    const cleanBar = String(it?.barcode || '').replace(/\D/g, '');
+    if (cleanBar) continue;
+    const normItem = normalizeText(it?.name || '');
+    if (!normItem || normItem.length < 3) continue;
+    if (normItem === normCand || normCand.includes(normItem) || normItem.includes(normCand)) {
+      return it;
+    }
+    const itemTokens = normItem
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 3 && !stopWords.has(t));
+    if (itemTokens.length >= 2 && itemTokens.every((t) => candTokens.has(t))) {
+      return it;
+    }
+  }
+  return null;
+}
+
+/**
+ * Mantém `customProducts` (fonte única de verdade por EAN) e `shoplists`
+ * 100% sincronizados com o registro canônico do `inventory`.
+ * Retorna `synced: false` quando nada mudou (garante idempotência na migração).
+ */
+export function syncCatalogAndListsWithInventoryItem(state, invRecord, previousBarcode = '') {
+  const customProducts = Array.isArray(state?.customProducts) ? [...state.customProducts] : [];
+  const shoplists = Array.isArray(state?.shoplists) ? [...state.shoplists] : [];
+  const cleanBar = normalizeBarcode(invRecord?.barcode || '');
+  const prevBar = normalizeBarcode(previousBarcode || '');
+
+  if (!cleanBar || !invRecord?.name) {
+    return { customProducts, shoplists, customProductId: null, synced: false };
+  }
+
+  const hashed = hashBarcodeBoaLista(cleanBar);
+  const prevHashed = prevBar ? hashBarcodeBoaLista(prevBar) : '';
+  const targetName = String(invRecord.name).trim();
+  const targetSourceName = String(invRecord.sourceName || targetName).trim();
+  const targetNormName = normalizeText(targetName);
+  const targetBrand = invRecord.brand || null;
+  const targetQty = invRecord.quantity || '';
+  const targetImage = invRecord.imageUrl || null;
+  const targetEdited = Boolean(invRecord.nameEditedByUser);
+
+  let customIdx = customProducts.findIndex(
+    (p) =>
+      normalizeBarcode(p?.barcode || '') === cleanBar ||
+      (hashed && p?.hashedBarcode === hashed)
+  );
+  if (customIdx < 0 && prevBar) {
+    customIdx = customProducts.findIndex(
+      (p) =>
+        normalizeBarcode(p?.barcode || '') === prevBar ||
+        (prevHashed && p?.hashedBarcode === prevHashed)
+    );
+  }
+
+  let synced = false;
+  let customProductId = null;
+
+  if (customIdx >= 0) {
+    const cur = customProducts[customIdx];
+    customProductId = cur.id;
+    const needsUpdate =
+      cur.name !== targetName ||
+      cur.normName !== targetNormName ||
+      (cur.sourceName || '') !== targetSourceName ||
+      normalizeBarcode(cur.barcode || '') !== cleanBar ||
+      cur.hashedBarcode !== hashed ||
+      (cur.brand || null) !== targetBrand ||
+      (cur.quantity || '') !== targetQty ||
+      (targetImage && cur.imageUrl !== targetImage) ||
+      Boolean(cur.nameEditedByUser) !== targetEdited;
+
+    if (needsUpdate) {
+      customProducts[customIdx] = {
+        ...cur,
+        barcode: cleanBar,
+        hashedBarcode: hashed,
+        name: targetName,
+        sourceName: cur.sourceName || targetSourceName,
+        normName: targetNormName,
+        brand: targetBrand,
+        quantity: targetQty,
+        imageUrl: targetImage || cur.imageUrl || null,
+        nameEditedByUser: targetEdited,
+      };
+      synced = true;
+    }
+  } else {
+    const apkStaticMatch = productByHashedBarcode.get(hashed) || null;
+    const nextProdId = Math.max(900000, ...customProducts.map((p) => Number(p.id) || 0)) + 1;
+    const newProd = {
+      id: nextProdId,
+      type: apkStaticMatch?.type ?? 0,
+      barcode: cleanBar,
+      hashedBarcode: hashed,
+      name: targetName,
+      sourceName: targetSourceName,
+      normName: targetNormName,
+      unitId: apkStaticMatch?.unitId ?? 4,
+      unitAbbr: apkStaticMatch?.unitAbbr || 'un',
+      pricingQty: apkStaticMatch?.pricingQty ?? 1,
+      categoryId: apkStaticMatch?.categoryId ?? 75,
+      topCategoryId: apkStaticMatch?.topCategoryId ?? 75,
+      imageUrl: targetImage,
+      brand: targetBrand,
+      quantity: targetQty,
+      nameEditedByUser: targetEdited,
+      isCustom: true,
+    };
+    customProducts.unshift(newProd);
+    customProductId = nextProdId;
+    synced = true;
+  }
+
+  // Propaga nome atualizado para listas de compras que referenciam este produto (custom ou apk)
+  const apkMatchByHash = productByHashedBarcode.get(hashed) || null;
+  const affectedProductIds = new Set([customProductId, apkMatchByHash?.id].filter(Boolean));
+  const nextShoplists = shoplists.map((list) => {
+    if (!Array.isArray(list?.items)) return list;
+    let listChanged = false;
+    const nextItems = list.items.map((it) => {
+      if (it?.productId && affectedProductIds.has(it.productId) && it.name !== targetName) {
+        listChanged = true;
+        return { ...it, name: targetName };
+      }
+      return it;
+    });
+    if (listChanged) {
+      synced = true;
+      return { ...list, items: nextItems };
+    }
+    return list;
+  });
+
+  return {
+    customProducts,
+    shoplists: nextShoplists,
+    customProductId,
+    synced,
   };
 }

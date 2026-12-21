@@ -17,17 +17,23 @@ import {
   getInvoices,
   getInventory,
   upsertInventoryItemSafely,
+  findUnbarcodedInventoryMatch,
+  syncCatalogAndListsWithInventoryItem,
   buildSeedInventory,
   getAvailableCities,
   compareShopListAcrossStores,
   normalizeText,
 } from './catalogEngine';
+import { migrateAppStateInventory } from './inventoryMigrationService';
 import { formatStoreFullAddress, haversineMeters } from './locationService';
 import { STORE_GROUPS, SEED_STORES, buildSeedCoupons } from '../data/seedData';
 import { hashBarcodeBoaLista, normalizeBarcode } from '../utils/barcodeCrypto';
 
 const STORAGE_KEY = 'BOALISTA_OFFLINE_STATE_V2';
+const PRE_MIGRATION_BACKUP_KEY = 'BOALISTA_PRE_MIGRATION_BACKUP_V2';
 const SQLITE_DB_NAME = 'boalista_local_v2.db';
+
+let lastMigrationReport = null;
 
 let sqliteDb = null;
 let appState = createInitialAppState();
@@ -347,7 +353,7 @@ export async function initDatabase() {
               mergedStores.push({ ...seedStore });
             }
           }
-          appState = {
+          const candidateState = {
             ...createInitialAppState(),
             ...parsed,
             stores: mergedStores,
@@ -362,6 +368,33 @@ export async function initDatabase() {
               ...(parsed.settings || {}),
             },
           };
+
+          const shouldBackup = Number(candidateState.version || 2) < 3;
+          if (shouldBackup) {
+            try {
+              const existingBak = await AsyncStorage.getItem(PRE_MIGRATION_BACKUP_KEY);
+              if (!existingBak) {
+                await AsyncStorage.setItem(PRE_MIGRATION_BACKUP_KEY, raw);
+                if (db) {
+                  await db.runAsync(
+                    'INSERT OR REPLACE INTO app_kv (key, val, updated_at) VALUES (?, ?, ?)',
+                    [PRE_MIGRATION_BACKUP_KEY, raw, Date.now()]
+                  );
+                }
+              }
+            } catch (e) {}
+          }
+
+          const mig = migrateAppStateInventory(candidateState);
+          lastMigrationReport = mig.report;
+          appState = mig.state;
+          if (
+            mig.report.totalChanged > 0 ||
+            mig.report.customProductsSynced > 0 ||
+            Number(candidateState.version || 2) < 3
+          ) {
+            await persistState(appState);
+          }
         }
       } else {
         appState = createInitialAppState();
@@ -1234,6 +1267,7 @@ export const databaseService = {
             barcode: entry.barcode || null,
             hashedBarcode: entry.barcode ? hashBarcodeBoaLista(entry.barcode) : null,
             name: entry.productName.trim(),
+            sourceName: entry.productName.trim(),
             normName: normalizeText(entry.productName),
             unitId: 4,
             unitAbbr: entry.unitAbbr || 'un',
@@ -1382,6 +1416,11 @@ export const databaseService = {
   async saveInventoryItem(itemInput = {}) {
     const now = Date.now();
     const cleanBar = normalizeBarcode(itemInput.barcode || '');
+    const previousItem = itemInput.id
+      ? (appState.inventory || []).find((it) => it.id === itemInput.id) || null
+      : null;
+    const previousBarcode = previousItem?.barcode || '';
+
     const res = upsertInventoryItemSafely(
       appState.inventory || [],
       { ...itemInput, barcode: cleanBar },
@@ -1400,32 +1439,20 @@ export const databaseService = {
 
     const { record, inventory } = res;
 
-    // Sincroniza também com customProducts se o código ainda não estiver no catálogo local
+    // Fonte única de verdade: sempre sincroniza inventory -> customProducts (recalculando normName) -> shoplists
     let customProducts = [...(appState.customProducts || [])];
+    let shoplists = [...(appState.shoplists || [])];
     if (record.barcode) {
-      const apkCheck = findProductByBarcode({ ...appState, customProducts }, record.barcode);
-      if (!apkCheck?.product) {
-        const nextProdId = Math.max(900000, ...customProducts.map((p) => p.id)) + 1;
-        customProducts.unshift({
-          id: nextProdId,
-          type: 0,
-          barcode: record.barcode,
-          hashedBarcode: hashBarcodeBoaLista(record.barcode),
-          name: record.name,
-          normName: normalizeText(record.name),
-          unitId: 4,
-          unitAbbr: 'un',
-          pricingQty: 1,
-          categoryId: 75,
-          topCategoryId: 75,
-          imageUrl: record.imageUrl,
-          brand: record.brand || null,
-          isCustom: true,
-        });
-      }
+      const syncRes = syncCatalogAndListsWithInventoryItem(
+        { ...appState, customProducts, shoplists },
+        record,
+        previousBarcode
+      );
+      customProducts = syncRes.customProducts;
+      shoplists = syncRes.shoplists;
     }
 
-    await persistState({ ...appState, inventory, customProducts });
+    await persistState({ ...appState, inventory, customProducts, shoplists });
     return {
       ok: true,
       duplicate: false,
@@ -1436,17 +1463,80 @@ export const databaseService = {
 
   async updateInventoryItem(id, patch = {}) {
     const now = Date.now();
+    const previousItem = (appState.inventory || []).find((it) => it.id === id) || null;
+    if (!previousItem) return;
+
+    let updatedRecord = null;
     const inventory = (appState.inventory || []).map((it) => {
       if (it.id !== id) return it;
       const cleanBar = patch.barcode !== undefined ? normalizeBarcode(patch.barcode) : it.barcode;
-      return {
+      const nameChanged = patch.name !== undefined && String(patch.name).trim() !== String(it.name || '').trim();
+      const nextPatch = { ...patch };
+      // Nunca sobrescreve sourceName já gravado
+      if (it.sourceName) {
+        nextPatch.sourceName = it.sourceName;
+      }
+      if (nameChanged) {
+        nextPatch.name = String(patch.name).trim();
+        nextPatch.nameEditedByUser = true;
+        nextPatch.needsNameReview = false;
+      }
+      updatedRecord = {
         ...it,
-        ...patch,
+        ...nextPatch,
+        sourceName: it.sourceName || nextPatch.sourceName || it.name,
         barcode: cleanBar,
         updatedAt: now,
       };
+      return updatedRecord;
     });
-    await persistState({ ...appState, inventory });
+
+    const shouldSyncCatalog = Boolean(
+      updatedRecord &&
+        updatedRecord.barcode &&
+        (patch.name !== undefined ||
+          patch.barcode !== undefined ||
+          patch.brand !== undefined ||
+          patch.quantity !== undefined ||
+          patch.imageUrl !== undefined)
+    );
+
+    if (shouldSyncCatalog) {
+      const syncRes = syncCatalogAndListsWithInventoryItem(
+        appState,
+        updatedRecord,
+        previousItem.barcode || ''
+      );
+      await persistState({
+        ...appState,
+        inventory,
+        customProducts: syncRes.customProducts,
+        shoplists: syncRes.shoplists,
+      });
+    } else {
+      await persistState({ ...appState, inventory });
+    }
+  },
+
+  findUnbarcodedInventoryMatch(candidateName = '') {
+    return findUnbarcodedInventoryMatch(appState.inventory || [], candidateName);
+  },
+
+  async runInventoryMigration() {
+    const preRaw = JSON.stringify(appState);
+    const mig = migrateAppStateInventory(appState);
+    lastMigrationReport = mig.report;
+    if (mig.report.totalChanged > 0 || mig.report.customProductsSynced > 0) {
+      try {
+        await AsyncStorage.setItem(PRE_MIGRATION_BACKUP_KEY, preRaw);
+      } catch (e) {}
+      await persistState(mig.state);
+    }
+    return mig.report;
+  },
+
+  getLastMigrationReport() {
+    return lastMigrationReport;
   },
 
   async adjustInventoryStock(id, delta = 1) {
@@ -1478,7 +1568,7 @@ export const databaseService = {
       if (!parsed || !Array.isArray(parsed.stores) || !Array.isArray(parsed.prices)) {
         return { ok: false, error: 'JSON inválido: faltam estruturas principais de lojas/preços.' };
       }
-      const nextState = {
+      const candidateState = {
         ...createInitialAppState(),
         ...parsed,
         coupons: Array.isArray(parsed.coupons) ? parsed.coupons : buildSeedCoupons(),
@@ -1489,9 +1579,19 @@ export const databaseService = {
           ...(parsed.settings || {}),
         },
       };
+      try {
+        await AsyncStorage.setItem(
+          PRE_MIGRATION_BACKUP_KEY,
+          typeof rawJsonString === 'string' ? rawJsonString : JSON.stringify(parsed)
+        );
+      } catch (e) {}
+      const mig = migrateAppStateInventory(candidateState);
+      lastMigrationReport = mig.report;
+      const nextState = mig.state;
       await persistState(nextState);
       return {
         ok: true,
+        migrationReport: mig.report,
         counts: {
           inventory: nextState.inventory.length,
           invoices: nextState.invoices.length,

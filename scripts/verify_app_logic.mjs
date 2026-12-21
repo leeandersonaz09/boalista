@@ -80,9 +80,16 @@ const {
   getInvoices,
   getInventory,
   upsertInventoryItemSafely,
+  findUnbarcodedInventoryMatch,
+  syncCatalogAndListsWithInventoryItem,
   enrichStore,
   getAvailableCities,
 } = loadSrcModule('src/services/catalogEngine.js');
+
+const {
+  VERIFIED_INVENTORY_CORRECTIONS,
+  migrateAppStateInventory,
+} = loadSrcModule('src/services/inventoryMigrationService.js');
 
 const {
   validateAccessKeyMod11,
@@ -114,6 +121,10 @@ const {
   LocalCacheManager,
   parseCosmosProductHtml,
   formatSmartProductName,
+  selectBestProductName,
+  extractQuantityFromText,
+  cleanBrandLabel,
+  cleanCategoryLabel,
 } = loadSrcModule('src/services/sefazBaService.js');
 
 const {
@@ -991,6 +1002,195 @@ assert.equal(explicitEdit.record.notes, 'Promoção comprada ontem');
 assert.equal(explicitEdit.record.bestSefazAddress, 'Av. Dom João VI, Salvador - BA');
 assert.equal(explicitEdit.record.createdAt, 1000);
 assert.equal(explicitEdit.inventory[1].id, 'inv_b');
+
+// Teste 18 (v2.6.5): Todos os 6 testes de aceitação (truncamento, sourceName, sync, migração 78 itens, idempotência, zero regressão)
+assert.equal(VERIFIED_INVENTORY_CORRECTIONS.length, 78, 'Tabela de correção deve conter exatamente os 78 produtos conferidos');
+
+// Monta estado v2 realista espelhando os 78 itens do CSV do usuário + divergências em customProducts
+const legacyInventory78 = VERIFIED_INVENTORY_CORRECTIONS.map((row, idx) => {
+  const isOldEight = row.ean === '7896010006322';
+  const isZeroPrice = row.ean === '7897200101957';
+  const isAbsolut = row.ean === '7312040017034';
+  const isJames = row.ean === '50196081';
+  const isNescau = row.ean === '7891000359822';
+  const isBetania = row.ean === '7898403780499';
+  return {
+    id: `inv_legacy_${idx + 1}`,
+    barcode: isOldEight ? '' : row.ean,
+    name: row.legacyName,
+    brand: isAbsolut ? 'ABSOLUT, THE ABSOLUT COMPANY AKTIEBOLAG' : isJames ? 'JAMES BUCHANAN&CO.' : '',
+    quantity: isAbsolut ? '1 l' : isNescau ? '60' : isBetania ? '200g' : '',
+    categories: isJames ? 'Boissons' : row.ean === '7898378180027' ? 'Grape nectars' : 'Supermercado',
+    price: isZeroPrice ? 0 : row.correctedPrice,
+    stockQty: 1,
+    lowestSefazPrice: null,
+    bestSefazStore: null,
+    bestSefazAddress: null,
+    notes: '',
+    createdAt: 1000 + idx,
+    updatedAt: 1000 + idx,
+  };
+});
+
+// Simula divergências reais em customProducts (incluindo normName antigo truncado)
+const legacyCustomProducts = [
+  {
+    id: 900001,
+    type: 0,
+    barcode: '7898378180812',
+    hashedBarcode: hashBarcodeBoaLista('7898378180812'),
+    name: 'SUCO TROPICAL DE UMB',
+    normName: 'suco tropical de umb',
+    unitId: 4,
+    unitAbbr: 'un',
+    pricingQty: 1,
+    categoryId: 75,
+    topCategoryId: 75,
+    isCustom: true,
+  },
+  {
+    id: 900002,
+    type: 0,
+    barcode: '7897200101940',
+    hashedBarcode: hashBarcodeBoaLista('7897200101940'),
+    name: 'VINHO CATAF 750ML UN',
+    normName: 'vinho cataf 750ml un',
+    unitId: 4,
+    unitAbbr: 'un',
+    pricingQty: 1,
+    categoryId: 75,
+    topCategoryId: 75,
+    isCustom: true,
+  },
+];
+
+const legacyV2State = {
+  ...state,
+  version: 2,
+  inventory: legacyInventory78,
+  customProducts: legacyCustomProducts,
+  shoplists: [
+    {
+      id: 1,
+      name: 'Lista Teste',
+      items: [{ id: 1, productId: 900002, name: 'VINHO CATAF 750ML UN', quantity: 1 }],
+    },
+  ],
+};
+
+const migRun1 = migrateAppStateInventory(legacyV2State, 1700000000000);
+const migratedState = migRun1.state;
+const migReport1 = migRun1.report;
+
+// Aceitação 1: Reexportação CSV com todos os 78 nomes corrigidos, zero truncados, preço 16,99 e Whisky Old Eight com EAN
+const migratedCsv = generateInventoryCsv(migratedState.inventory);
+assert.ok(migratedCsv.includes('TOTAL;78 produtos'));
+assert.ok(!migratedCsv.includes('CONHAQUE ALCATRAO S;'));
+assert.ok(!migratedCsv.includes('BEB VODKA NAT MARACU 900'));
+assert.ok(!migratedCsv.includes('VINHO CATAF pessego 750ML UN'));
+assert.ok(!migratedCsv.includes('ABSOLUT, THE ABSOLUT COMPANY AKTIEBOLAG BEB VODKA ABSOLUT 1L 1 L'));
+for (const row of VERIFIED_INVENTORY_CORRECTIONS) {
+  assert.ok(
+    migratedCsv.includes(`${row.ean};${row.correctedName};`),
+    `CSV migrado deve conter EAN ${row.ean} com nome "${row.correctedName}"`
+  );
+}
+const catafMorango = migratedState.inventory.find((i) => i.barcode === '7897200101957');
+assert.equal(catafMorango.price, 16.99);
+assert.equal(catafMorango.sourceName, 'COOLER CATAF 750ML UN');
+const oldEight = migratedState.inventory.find((i) => i.barcode === '7896010006322');
+assert.ok(oldEight && oldEight.name === 'WHISKY OLD EIGHT 900ML' && oldEight.sourceName === 'Whisky Old Eight');
+
+// Aceitação 2: Seleção inteligente da origem + formatSmartProductName sem poluição + sourceName imutável + edição protegida
+const bestPick = selectBestProductName([
+  { name: 'CONHAQUE ALCATRAO S', source: 'sefaz_sugestao' },
+  { name: 'CONHAQUE SAO JOAO DA BARRA 900ML', source: 'sefaz_produtos' },
+]);
+assert.equal(bestPick.bestName, 'CONHAQUE SAO JOAO DA BARRA 900ML');
+assert.equal(bestPick.nameSource, 'sefaz_produtos');
+
+assert.equal(formatSmartProductName('MARATA SUCO GOIABA 1L', 'MARATÁ', '1 l'), 'MARATA SUCO GOIABA 1L');
+assert.equal(formatSmartProductName('ACHOCOLATADO TODDYNHO 200ML', 'TODDYNHO', '200 ml'), 'ACHOCOLATADO TODDYNHO 200ML');
+assert.equal(formatSmartProductName('NESCAU FATOR CRESCER 180ML', 'NESCAU', '60'), 'NESCAU FATOR CRESCER 180ML');
+assert.equal(formatSmartProductName('ACHOCOLATADO BETANIA 200 ML', 'BETÂNIA', '200g'), 'ACHOCOLATADO BETANIA 200 ML');
+assert.equal(cleanBrandLabel('ABSOLUT, THE ABSOLUT COMPANY AKTIEBOLAG'), 'ABSOLUT');
+assert.equal(extractQuantityFromText('60'), '');
+assert.equal(extractQuantityFromText('CONHAQUE 1X900ML'), '900ML');
+assert.equal(cleanCategoryLabel('en:UHT milk fortified with vitamins'), 'Laticínios & Bebidas Lácteas');
+assert.equal(cleanCategoryLabel('Boissons'), 'Bebidas');
+
+const afterScanSave = upsertInventoryItemSafely(
+  [],
+  {
+    barcode: '7896022610005',
+    name: 'CONHAQUE ALCATRAO SAO JOAO DA BARRA 900ML',
+    sourceName: 'CONHAQUE ALCATRAO S',
+    nameEditedByUser: true,
+    price: 28.99,
+    stockQty: 1,
+  },
+  1000
+);
+assert.equal(afterScanSave.record.sourceName, 'CONHAQUE ALCATRAO S');
+const afterPriceOnlyEdit = upsertInventoryItemSafely(
+  afterScanSave.inventory,
+  {
+    id: afterScanSave.record.id,
+    lowestSefazPrice: 25.5,
+    bestSefazStore: 'Atakarejo',
+  },
+  2000
+);
+assert.equal(afterPriceOnlyEdit.record.name, 'CONHAQUE ALCATRAO SAO JOAO DA BARRA 900ML');
+assert.equal(afterPriceOnlyEdit.record.sourceName, 'CONHAQUE ALCATRAO S');
+
+// Aceitação 3: Busca por "maracujá", "natasha" e "catafesta" + zero divergência inventory × customProducts
+const sMaracuja = searchProducts(migratedState, { query: 'maracujá', limit: 20 });
+const sNatasha = searchProducts(migratedState, { query: 'natasha', limit: 20 });
+const sCatafesta = searchProducts(migratedState, { query: 'catafesta', limit: 20 });
+assert.ok(sMaracuja.items.some((p) => p.barcode === '7891125160471'), 'Busca por maracujá deve achar Vodka Natasha Maracujá');
+assert.ok(sMaracuja.items.some((p) => p.barcode === '7898378180447'), 'Busca por maracujá deve achar Suco Maratá Néctar Maracujá');
+assert.ok(sNatasha.items.length >= 3, 'Busca por natasha deve achar as 3 vodkas Natasha');
+assert.ok(sCatafesta.items.some((p) => p.barcode === '7897200101940') && sCatafesta.items.some((p) => p.barcode === '7897200101957'), 'Busca por catafesta deve achar os 2 coolers Catafesta');
+
+for (const invItem of migratedState.inventory) {
+  const cp = migratedState.customProducts.find((c) => c.barcode === invItem.barcode);
+  assert.ok(cp, `EAN ${invItem.barcode} deve existir em customProducts`);
+  assert.equal(cp.name, invItem.name, `Divergência inventory × customProducts no EAN ${invItem.barcode}`);
+}
+assert.equal(migratedState.shoplists[0].items[0].name, 'COOLER CATAFESTA PESSEGO 750ML');
+
+// Aceitação 4: Match de item sem barcode para vínculo ao escanear depois
+const unbarMatch = findUnbarcodedInventoryMatch(legacyInventory78, 'WHISKY OLD EIGHT 900ML');
+assert.ok(unbarMatch && unbarMatch.name === 'Whisky Old Eight' && unbarMatch.barcode === '');
+assert.ok(legacyInventory78.find((i) => i.barcode === '7897200101957').price === 0);
+
+// Aceitação 5: Idempotência estrita — rodar migração uma 2ª vez gera ZERO mudanças
+const migRun2 = migrateAppStateInventory(migratedState, 1700000009999);
+assert.equal(migRun2.report.totalChanged, 0, 'Segunda migração deve alterar 0 itens');
+assert.equal(migRun2.report.namesCorrected, 0);
+assert.equal(migRun2.report.pricesFixed, 0);
+assert.equal(migRun2.report.barcodesFilled, 0);
+assert.equal(migRun2.report.customProductsSynced, 0);
+
+// Aceitação 6: Zero regressão em lojas, preços SEFAZ, cupons, notas e contagem de 78 itens
+assert.deepEqual(migratedState.stores, legacyV2State.stores);
+assert.deepEqual(migratedState.prices, legacyV2State.prices);
+assert.deepEqual(migratedState.coupons, legacyV2State.coupons);
+assert.deepEqual(migratedState.invoices, legacyV2State.invoices);
+assert.equal(migratedState.inventory.length, 78);
+
+console.log('MIGRATION REPORT (78 ITEMS):', {
+  totalInventory: migReport1.totalInventory,
+  totalChanged: migReport1.totalChanged,
+  namesCorrected: migReport1.namesCorrected,
+  pricesFixed: migReport1.pricesFixed,
+  barcodesFilled: migReport1.barcodesFilled,
+  brandsFilled: migReport1.brandsFilled,
+  quantitiesFilled: migReport1.quantitiesFilled,
+  customProductsSynced: migReport1.customProductsSynced,
+  secondRunChanged: migRun2.report.totalChanged,
+});
 
 console.log('ALL VERIFICATION CHECKS PASSED:', {
   apkProducts: meta.totalApkProducts,

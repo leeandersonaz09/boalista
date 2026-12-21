@@ -69,6 +69,9 @@ export default function InventoryScreen({ navigation, route }) {
   const [manualCodeVisible, setManualCodeVisible] = useState(false);
   const [manualCodeInput, setManualCodeInput] = useState('');
   const [scanResult, setScanResult] = useState(null);
+  const [scanNameInput, setScanNameInput] = useState('');
+  const [scanBrandInput, setScanBrandInput] = useState('');
+  const [scanQtyInput, setScanQtyInput] = useState('');
   const [scanPriceInput, setScanPriceInput] = useState('');
   const [scanStockInput, setScanStockInput] = useState('1');
   const [permission, requestPermission] = useCameraPermissions();
@@ -121,6 +124,9 @@ export default function InventoryScreen({ navigation, route }) {
     setScanned(false);
     setScanLoading(false);
     setScanResult(null);
+    setScanNameInput('');
+    setScanBrandInput('');
+    setScanQtyInput('');
     setScanPriceInput('');
     setScanStockInput('1');
     setManualCodeInput('');
@@ -178,7 +184,9 @@ export default function InventoryScreen({ navigation, route }) {
       }
 
       const apkMatch = databaseService.findProductByBarcode(clean);
-      const multi = await lookupBarcodeMultiSource(clean, userLoc);
+      const multi = await lookupBarcodeMultiSource(clean, userLoc, {
+        localCatalogName: apkMatch?.product?.name || '',
+      });
 
       const resolvedName =
         multi?.ok && multi.name
@@ -231,30 +239,65 @@ export default function InventoryScreen({ navigation, route }) {
           ? multi.sourcesUsed?.join(' + ') || 'Consulta Online'
           : 'Catálogo Local';
 
-      setScanResult({
-        id: invMatch?.id || null,
-        barcode: clean,
-        name: resolvedName,
-        brand: multi?.brand || invMatch?.brand || apkMatch?.product?.brand || '',
-        quantity: multi?.quantity || invMatch?.quantity || '',
-        categories:
-          multi?.categories ||
-          invMatch?.categories ||
-          (apkMatch?.product ? databaseService.getCategoryById(apkMatch.product.topCategoryId).name : 'Mercearia'),
-        imageUrl: multi?.imageUrl || invMatch?.imageUrl || apkMatch?.product?.imageUrl || null,
-        lowestSefazPrice,
-        bestSefazStore,
-        bestSefazAddress,
-        bestSefazLatitude,
-        bestSefazLongitude,
-        sefazOffers,
-        sefazSummary: multi?.sefazSummary || null,
-        sourceLabel,
-        isExisting: Boolean(invMatch),
-        apkProductId: apkMatch?.product?.id || null,
-      });
-      setScanPriceInput(formatMoneyEdit(suggestedPrice));
-      setScanStockInput(String(invMatch?.stockQty ?? 1));
+      const showScanSheet = () => {
+        const resolvedBrand = multi?.brand || invMatch?.brand || apkMatch?.product?.brand || '';
+        const resolvedQty = multi?.quantity || invMatch?.quantity || '';
+        const resolvedSourceName = multi?.sourceName || resolvedName;
+        setScanResult({
+          id: invMatch?.id || null,
+          barcode: clean,
+          name: resolvedName,
+          sourceName: resolvedSourceName,
+          nameSource: multi?.nameSource || (apkMatch?.product ? 'catalog_local' : 'scan'),
+          needsNameReview: Boolean(multi?.needsNameReview),
+          brand: resolvedBrand,
+          quantity: resolvedQty,
+          categories:
+            multi?.categories ||
+            invMatch?.categories ||
+            (apkMatch?.product ? databaseService.getCategoryById(apkMatch.product.topCategoryId).name : 'Mercearia'),
+          imageUrl: multi?.imageUrl || invMatch?.imageUrl || apkMatch?.product?.imageUrl || null,
+          lowestSefazPrice,
+          bestSefazStore,
+          bestSefazAddress,
+          bestSefazLatitude,
+          bestSefazLongitude,
+          sefazOffers,
+          sefazSummary: multi?.sefazSummary || null,
+          sourceLabel,
+          isExisting: Boolean(invMatch),
+          apkProductId: apkMatch?.product?.id || null,
+        });
+        setScanNameInput(resolvedName);
+        setScanBrandInput(resolvedBrand);
+        setScanQtyInput(resolvedQty);
+        setScanPriceInput(formatMoneyEdit(suggestedPrice));
+        setScanStockInput(String(invMatch?.stockQty ?? 1));
+      };
+
+      const unbarcoded = databaseService.findUnbarcodedInventoryMatch(resolvedName);
+      if (unbarcoded) {
+        setScanLoading(false);
+        Alert.alert(
+          'Item sem código de barras encontrado',
+          `"${unbarcoded.name}" já existe no seu estoque sem EAN.\n\nDeseja vincular o código ${clean} a esse produto existente (mantendo seus dados) em vez de criar um duplicado?`,
+          [
+            { text: 'Criar Novo', onPress: showScanSheet },
+            {
+              text: 'Vincular EAN e Editar',
+              onPress: async () => {
+                await databaseService.updateInventoryItem(unbarcoded.id, { barcode: clean });
+                setScannerVisible(false);
+                resetScannerState();
+                openManualForm({ ...unbarcoded, barcode: clean });
+              },
+            },
+          ]
+        );
+        return;
+      }
+
+      showScanSheet();
     } catch (err) {
       Alert.alert('Erro na consulta', err?.message || 'Não foi possível consultar este código.');
       resetScannerState();
@@ -265,102 +308,133 @@ export default function InventoryScreen({ navigation, route }) {
 
   const handleSaveScanResult = async (goToDetails = false) => {
     if (!scanResult) return;
+    const editedName = scanNameInput.trim() || scanResult.name;
+    if (!editedName) {
+      Alert.alert('Nome obrigatório', 'Informe o nome do produto antes de salvar.');
+      return;
+    }
     const parsedPrice = scanPriceInput.trim() ? parseDecimalInput(scanPriceInput) : 0;
     if (scanPriceInput.trim() && parsedPrice === null) {
       Alert.alert('Preço inválido', 'Digite um valor numérico, como 12,90.');
       return;
     }
     const parsedStock = Math.max(0, parseInt(scanStockInput || '1', 10) || 1);
+    const originalSourceName = scanResult.sourceName || scanResult.name;
+    const wasEdited = editedName !== originalSourceName;
 
-    const saved = await databaseService.saveInventoryItem({
-      id: scanResult.id || undefined,
-      barcode: scanResult.barcode,
-      name: scanResult.name,
-      brand: scanResult.brand,
-      quantity: scanResult.quantity,
-      categories: scanResult.categories,
-      imageUrl: scanResult.imageUrl,
-      price: parsedPrice || 0,
-      stockQty: parsedStock,
-      lowestSefazPrice: scanResult.lowestSefazPrice,
-      bestSefazStore: scanResult.bestSefazStore,
-      bestSefazAddress:
-        scanResult.bestSefazAddress || scanResult.sefazOffers?.[0]?.storeInfo?.address || null,
-      bestSefazLatitude:
-        scanResult.bestSefazLatitude ?? scanResult.sefazOffers?.[0]?.storeInfo?.latitude ?? null,
-      bestSefazLongitude:
-        scanResult.bestSefazLongitude ?? scanResult.sefazOffers?.[0]?.storeInfo?.longitude ?? null,
-    });
+    const executeSave = async (priceToSave) => {
+      const saved = await databaseService.saveInventoryItem({
+        id: scanResult.id || undefined,
+        barcode: scanResult.barcode,
+        name: editedName,
+        sourceName: originalSourceName,
+        nameEditedByUser: wasEdited,
+        nameSource: wasEdited ? 'user_scan_edit' : (scanResult.nameSource || 'scan'),
+        needsNameReview: wasEdited ? false : Boolean(scanResult.needsNameReview),
+        brand: scanBrandInput.trim(),
+        quantity: scanQtyInput.trim(),
+        categories: scanResult.categories,
+        imageUrl: scanResult.imageUrl,
+        price: priceToSave,
+        stockQty: parsedStock,
+        lowestSefazPrice: scanResult.lowestSefazPrice,
+        bestSefazStore: scanResult.bestSefazStore,
+        bestSefazAddress:
+          scanResult.bestSefazAddress || scanResult.sefazOffers?.[0]?.storeInfo?.address || null,
+        bestSefazLatitude:
+          scanResult.bestSefazLatitude ?? scanResult.sefazOffers?.[0]?.storeInfo?.latitude ?? null,
+        bestSefazLongitude:
+          scanResult.bestSefazLongitude ?? scanResult.sefazOffers?.[0]?.storeInfo?.longitude ?? null,
+      });
 
-    if (saved?.duplicate && saved.existing) {
-      Alert.alert(
-        'Produto já cadastrado',
-        `"${saved.existing.name}" (EAN ${saved.existing.barcode || scanResult.barcode}) já está salvo no seu estoque.\n\nQtd atual: ${saved.existing.stockQty ?? 1} un. • Preço: ${formatCurrencyBRL(saved.existing.price)}\n\nOs dados salvos foram mantidos. Deseja abrir para editar?`,
-        [
-          {
-            text: 'Manter e Escanear Outro',
-            style: 'cancel',
-            onPress: () => resetScannerState(),
-          },
-          {
-            text: 'Abrir para Editar',
-            onPress: () => {
-              setScannerVisible(false);
-              resetScannerState();
-              openManualForm(saved.existing);
+      if (saved?.duplicate && saved.existing) {
+        Alert.alert(
+          'Produto já cadastrado',
+          `"${saved.existing.name}" (EAN ${saved.existing.barcode || scanResult.barcode}) já está salvo no seu estoque.\n\nQtd atual: ${saved.existing.stockQty ?? 1} un. • Preço: ${formatCurrencyBRL(saved.existing.price)}\n\nOs dados salvos foram mantidos. Deseja abrir para editar?`,
+          [
+            {
+              text: 'Manter e Escanear Outro',
+              style: 'cancel',
+              onPress: () => resetScannerState(),
             },
+            {
+              text: 'Abrir para Editar',
+              onPress: () => {
+                setScannerVisible(false);
+                resetScannerState();
+                openManualForm(saved.existing);
+              },
+            },
+          ]
+        );
+        return;
+      }
+
+      // Salva também cotações SEFAZ-BA retornadas no banco de preços do BoaLista
+      if (Array.isArray(scanResult.sefazOffers) && scanResult.sefazOffers.length > 0) {
+        const entries = scanResult.sefazOffers.slice(0, 10).map((off) => ({
+          productId: scanResult.apkProductId || null,
+          productName: editedName,
+          barcode: scanResult.barcode,
+          groupId: off.groupId,
+          rawStoreName: off.storeInfo?.rawName || off.storeName,
+          branchName: off.branchName,
+          city: off.city || userLoc?.city || 'Salvador',
+          state: off.state || 'BA',
+          isOnline: false,
+          distanceMeters: off.distanceMeters,
+          storeLatitude: off.storeInfo?.latitude ?? null,
+          storeLongitude: off.storeInfo?.longitude ?? null,
+          neighborhood: off.storeInfo?.neighborhood || '',
+          storeAddress: off.storeInfo?.address || '',
+          value: off.price,
+          originalValue: off.originalValue,
+          source: 'sefaz_ba',
+          description: `SEFAZ-BA NFC-e • ${off.intervalLabel}`,
+          imageUrl: off.imageUrl || scanResult.imageUrl,
+          promoTag: off.promoTag,
+        }));
+        await databaseService.applyScrapedPrices(entries);
+      }
+
+      const barcodeSaved = saved.record.barcode;
+      setScannerVisible(false);
+      resetScannerState();
+
+      if (goToDetails && barcodeSaved) {
+        const prodMatch = databaseService.findProductByBarcode(barcodeSaved);
+        if (prodMatch?.product) {
+          navigation.navigate('ProductDetail', {
+            productId: prodMatch.product.id,
+            barcode: barcodeSaved,
+          });
+          return;
+        }
+      }
+
+      Alert.alert(
+        saved.updated ? 'Estoque Atualizado' : 'Salvo no Estoque',
+        `"${saved.record.name}" salvo com ${saved.record.stockQty} un. e ${formatCurrencyBRL(saved.record.price)}.`
+      );
+    };
+
+    if (!parsedPrice || parsedPrice <= 0) {
+      Alert.alert(
+        'Preço zerado (R$ 0,00)',
+        'Deseja informar o preço do produto antes de salvar ou gravar como R$ 0,00?',
+        [
+          { text: 'Informar Preço', style: 'cancel' },
+          {
+            text: 'Salvar R$ 0,00',
+            style: 'destructive',
+            onPress: () => executeSave(0),
           },
         ]
       );
       return;
     }
 
-    // Salva também cotações SEFAZ-BA retornadas no banco de preços do BoaLista
-    if (Array.isArray(scanResult.sefazOffers) && scanResult.sefazOffers.length > 0) {
-      const entries = scanResult.sefazOffers.slice(0, 10).map((off) => ({
-        productId: scanResult.apkProductId || null,
-        productName: scanResult.name,
-        barcode: scanResult.barcode,
-        groupId: off.groupId,
-        rawStoreName: off.storeInfo?.rawName || off.storeName,
-        branchName: off.branchName,
-        city: off.city || userLoc?.city || 'Salvador',
-        state: off.state || 'BA',
-        isOnline: false,
-        distanceMeters: off.distanceMeters,
-        storeLatitude: off.storeInfo?.latitude ?? null,
-        storeLongitude: off.storeInfo?.longitude ?? null,
-        neighborhood: off.storeInfo?.neighborhood || '',
-        storeAddress: off.storeInfo?.address || '',
-        value: off.price,
-        originalValue: off.originalValue,
-        source: 'sefaz_ba',
-        description: `SEFAZ-BA NFC-e • ${off.intervalLabel}`,
-        imageUrl: off.imageUrl || scanResult.imageUrl,
-        promoTag: off.promoTag,
-      }));
-      await databaseService.applyScrapedPrices(entries);
-    }
-
-    const barcodeSaved = saved.record.barcode;
-    setScannerVisible(false);
-    resetScannerState();
-
-    if (goToDetails && barcodeSaved) {
-      const prodMatch = databaseService.findProductByBarcode(barcodeSaved);
-      if (prodMatch?.product) {
-        navigation.navigate('ProductDetail', {
-          productId: prodMatch.product.id,
-          barcode: barcodeSaved,
-        });
-        return;
-      }
-    }
-
-    Alert.alert(
-      saved.updated ? 'Estoque Atualizado' : 'Salvo no Estoque',
-      `"${saved.record.name}" salvo com ${saved.record.stockQty} un. e ${formatCurrencyBRL(saved.record.price)}.`
-    );
+    await executeSave(parsedPrice);
   };
 
   const openManualForm = (prefill = null) => {
@@ -407,7 +481,9 @@ export default function InventoryScreen({ navigation, route }) {
     }
     setAutofilling(true);
     const localProd = databaseService.findProductByBarcode(clean)?.product;
-    const online = await lookupBarcodeMultiSource(clean, userLoc);
+    const online = await lookupBarcodeMultiSource(clean, userLoc, {
+      localCatalogName: localProd?.name || '',
+    });
     setAutofilling(false);
 
     if (online?.ok || localProd) {
@@ -477,30 +553,80 @@ export default function InventoryScreen({ navigation, route }) {
     }
     const stockQty = Math.max(0, parseInt(formStock || '1', 10) || 0);
 
-    const res = await databaseService.saveInventoryItem({
-      id: editingId || undefined,
-      barcode: cleanBar,
-      name: formName.trim(),
-      brand: formBrand.trim(),
-      quantity: formQty.trim(),
-      categories: formCat.trim() || 'Mercearia',
-      imageUrl: formImageUrl.trim() || null,
-      price: parsedPrice || 0,
-      stockQty,
-      notes: formNotes.trim(),
-    });
-    if (res?.duplicate && res.existing) {
+    const commitFormSave = async (priceToSave) => {
+      const res = await databaseService.saveInventoryItem({
+        id: editingId || undefined,
+        barcode: cleanBar,
+        name: formName.trim(),
+        nameEditedByUser: true,
+        nameSource: editingId ? 'user_edit' : 'user_manual',
+        needsNameReview: false,
+        brand: formBrand.trim(),
+        quantity: formQty.trim(),
+        categories: formCat.trim() || 'Mercearia',
+        imageUrl: formImageUrl.trim() || null,
+        price: priceToSave,
+        stockQty,
+        notes: formNotes.trim(),
+      });
+      if (res?.duplicate && res.existing) {
+        Alert.alert(
+          'Produto já cadastrado',
+          `"${res.existing.name}" (EAN ${cleanBar}) já está no seu estoque.\n\nOs dados salvos foram mantidos. Deseja abrir o produto existente para editar?`,
+          [
+            { text: 'Manter como está', style: 'cancel' },
+            { text: 'Abrir para Editar', onPress: () => openManualForm(res.existing) },
+          ]
+        );
+        return;
+      }
+      setFormVisible(false);
+    };
+
+    const runChecksAndSave = () => {
+      if (!parsedPrice || parsedPrice <= 0) {
+        Alert.alert(
+          'Preço zerado (R$ 0,00)',
+          'Deseja informar o preço do produto antes de salvar ou gravar como R$ 0,00?',
+          [
+            { text: 'Informar Preço', style: 'cancel' },
+            {
+              text: 'Salvar R$ 0,00',
+              style: 'destructive',
+              onPress: () => commitFormSave(0),
+            },
+          ]
+        );
+        return;
+      }
+      commitFormSave(parsedPrice);
+    };
+
+    if (!editingId && !cleanBar) {
+      const unbarcodedMatch = databaseService.findUnbarcodedInventoryMatch(formName.trim());
+      if (unbarcodedMatch) {
+        Alert.alert(
+          'Item sem código de barras encontrado',
+          `"${unbarcodedMatch.name}" já está cadastrado sem EAN.\n\nDeseja abrir o existente para editar em vez de duplicar?`,
+          [
+            { text: 'Criar Mesmo Assim', onPress: runChecksAndSave },
+            { text: 'Abrir Existente', onPress: () => openManualForm(unbarcodedMatch) },
+          ]
+        );
+        return;
+      }
       Alert.alert(
-        'Produto já cadastrado',
-        `"${res.existing.name}" (EAN ${cleanBar}) já está no seu estoque.\n\nOs dados salvos foram mantidos. Deseja abrir o produto existente para editar?`,
+        'Produto sem código de barras',
+        'Salvar sem EAN dificulta a comparação de preços. Deseja informar o código agora ou salvar mesmo assim?',
         [
-          { text: 'Manter como está', style: 'cancel' },
-          { text: 'Abrir para Editar', onPress: () => openManualForm(res.existing) },
+          { text: 'Informar EAN', style: 'cancel' },
+          { text: 'Salvar sem EAN', onPress: runChecksAndSave },
         ]
       );
       return;
     }
-    setFormVisible(false);
+
+    runChecksAndSave();
   };
 
   const handleDeleteItem = (item) => {
@@ -830,6 +956,25 @@ export default function InventoryScreen({ navigation, route }) {
                 <Ionicons name="barcode-outline" size={13} color={colors.textSecondary} />
                 <Text style={styles.barcodeText}>{item.barcode}</Text>
                 <Ionicons name="copy-outline" size={12} color={colors.textSecondary} />
+              </TouchableOpacity>
+            ) : (
+              <TouchableOpacity
+                style={styles.missingBarcodePill}
+                onPress={() => openManualForm(item)}
+              >
+                <Ionicons name="alert-circle" size={13} color="#B45309" />
+                <Text style={styles.missingBarcodeText}>
+                  Sem código de barras • Toque para vincular
+                </Text>
+              </TouchableOpacity>
+            )}
+            {item.needsNameReview ? (
+              <TouchableOpacity
+                style={styles.reviewNamePill}
+                onPress={() => openManualForm(item)}
+              >
+                <Ionicons name="create-outline" size={12} color="#92400E" />
+                <Text style={styles.reviewNameText}>Revisar nome</Text>
               </TouchableOpacity>
             ) : null}
           </View>
@@ -1226,6 +1371,47 @@ export default function InventoryScreen({ navigation, route }) {
                     ))}
                   </View>
                 ) : null}
+
+                {/* Aviso quando descrição da fonte pode estar truncada/abreviada */}
+                {scanResult.needsNameReview ? (
+                  <View style={styles.reviewBanner}>
+                    <Ionicons name="warning-outline" size={16} color="#B45309" />
+                    <Text style={styles.reviewBannerText}>
+                      Descrição da NFC-e pode estar abreviada — revise o nome abaixo antes de salvar.
+                    </Text>
+                  </View>
+                ) : null}
+
+                <View style={{ marginBottom: 8 }}>
+                  <Text style={styles.fieldLabel}>Nome do Produto (editável):</Text>
+                  <TextInput
+                    style={styles.sheetInput}
+                    placeholder="Nome completo do produto"
+                    value={scanNameInput}
+                    onChangeText={setScanNameInput}
+                  />
+                </View>
+
+                <View style={[styles.inputPairRow, { marginBottom: 8 }]}>
+                  <View style={{ flex: 2 }}>
+                    <Text style={styles.fieldLabel}>Marca:</Text>
+                    <TextInput
+                      style={styles.sheetInput}
+                      placeholder="Ex: Maratá, Natasha..."
+                      value={scanBrandInput}
+                      onChangeText={setScanBrandInput}
+                    />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.fieldLabel}>Volume / Peso:</Text>
+                    <TextInput
+                      style={styles.sheetInput}
+                      placeholder="Ex: 900ML"
+                      value={scanQtyInput}
+                      onChangeText={setScanQtyInput}
+                    />
+                  </View>
+                </View>
 
                 <View style={styles.inputPairRow}>
                   <View style={{ flex: 2 }}>
@@ -2272,5 +2458,59 @@ const styles = StyleSheet.create({
     zIndex: 21,
     elevation: 6,
     ...shadows.large,
+  },
+  missingBarcodePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    gap: 5,
+    backgroundColor: '#FEF3C7',
+    borderWidth: 1,
+    borderColor: '#FCD34D',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
+    marginTop: 2,
+  },
+  missingBarcodeText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#92400E',
+  },
+  reviewNamePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    gap: 4,
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 6,
+    marginTop: 3,
+  },
+  reviewNameText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#92400E',
+  },
+  reviewBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#FEF3C7',
+    borderWidth: 1,
+    borderColor: '#FCD34D',
+    borderRadius: radius.md,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    marginBottom: 10,
+  },
+  reviewBannerText: {
+    flex: 1,
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#92400E',
   },
 });

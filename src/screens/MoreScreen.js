@@ -510,7 +510,7 @@ export default function MoreScreen({ navigation }) {
         </View>
 
         <View style={styles.aboutFooterCard}>
-          <Text style={styles.aboutFooterTitle}>Sobre o BoaLista v2.6.4</Text>
+          <Text style={styles.aboutFooterTitle}>Sobre o BoaLista v2.6.5</Text>
           <Text style={styles.aboutFooterText}>
             Comparador regional de preços de supermercados, listas de compras, estoque e leitura de notas fiscais direto no seu aparelho, sem necessidade de login.
           </Text>
