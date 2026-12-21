@@ -79,6 +79,7 @@ const {
   getCoupons,
   getInvoices,
   getInventory,
+  upsertInventoryItemSafely,
   enrichStore,
   getAvailableCities,
 } = loadSrcModule('src/services/catalogEngine.js');
@@ -892,6 +893,104 @@ assert.ok(shopListCsv.startsWith('\uFEFF') && !shopListCsv.includes('=""') && sh
 
 const shopListHtml = generateShopListHtmlReport(sampleShopList);
 assert.ok(shopListHtml.includes('name="viewport"') && shopListHtml.includes('break-inside: avoid') && shopListHtml.includes('<tfoot>') && shopListHtml.includes('86,90'));
+
+// Teste 17 (v2.6.4): Proteção contra substituição automática de produto já cadastrado no estoque
+const existingInventory = [
+  {
+    id: 'inv_a',
+    barcode: '7894900011517',
+    name: 'Coca-Cola 2L (Editado pelo Usuário)',
+    brand: 'Coca-Cola',
+    quantity: '2L',
+    categories: 'Bebidas',
+    price: 7.49,
+    stockQty: 6,
+    lowestSefazPrice: 7.99,
+    bestSefazStore: 'Total Atacado',
+    bestSefazAddress: 'Av. Dom João VI, Salvador - BA',
+    notes: 'Promoção comprada ontem',
+    createdAt: 1000,
+    updatedAt: 2000,
+  },
+  {
+    id: 'inv_b',
+    barcode: '7891000315507',
+    name: 'Café Pilão 500g',
+    brand: 'Pilão',
+    quantity: '500g',
+    categories: 'Mercearia',
+    price: 17.9,
+    stockQty: 2,
+    lowestSefazPrice: null,
+    bestSefazStore: null,
+    bestSefazAddress: null,
+    notes: 'Corredor 3',
+    createdAt: 1500,
+    updatedAt: 1500,
+  },
+];
+
+// 17a: Re-escanear / adicionar sem id com EAN existente NÃO sobrescreve
+const dupAdd = upsertInventoryItemSafely(
+  existingInventory,
+  {
+    barcode: '7894900011517',
+    name: 'REFRIGERANTE COCA-COLA ORIGINAL PET 2L',
+    price: 11.99,
+    stockQty: 1,
+    notes: '',
+  },
+  9999
+);
+assert.equal(dupAdd.ok, false);
+assert.equal(dupAdd.duplicate, true);
+assert.equal(dupAdd.updated, false);
+assert.equal(dupAdd.existing.id, 'inv_a');
+assert.equal(dupAdd.inventory[0].name, 'Coca-Cola 2L (Editado pelo Usuário)');
+assert.equal(dupAdd.inventory[0].price, 7.49);
+assert.equal(dupAdd.inventory[0].stockQty, 6);
+assert.equal(dupAdd.inventory[0].notes, 'Promoção comprada ontem');
+
+// 17b: Alterar código de barras do item A para o código já usado pelo item B também bloqueia
+const dupRenameBar = upsertInventoryItemSafely(
+  existingInventory,
+  {
+    id: 'inv_a',
+    barcode: '7891000315507',
+    name: 'Coca-Cola 2L',
+    price: 7.49,
+    stockQty: 6,
+  },
+  9999
+);
+assert.equal(dupRenameBar.ok, false);
+assert.equal(dupRenameBar.duplicate, true);
+assert.equal(dupRenameBar.existing.id, 'inv_b');
+assert.equal(dupRenameBar.inventory[0].barcode, '7894900011517');
+assert.equal(dupRenameBar.inventory[1].barcode, '7891000315507');
+
+// 17c: Edição explícita passando o próprio id atualiza corretamente preservando metadados
+const explicitEdit = upsertInventoryItemSafely(
+  existingInventory,
+  {
+    id: 'inv_a',
+    barcode: '7894900011517',
+    name: 'Coca-Cola 2L (Atualizado)',
+    price: 7.29,
+    stockQty: 8,
+  },
+  5000
+);
+assert.equal(explicitEdit.ok, true);
+assert.equal(explicitEdit.duplicate, false);
+assert.equal(explicitEdit.updated, true);
+assert.equal(explicitEdit.record.name, 'Coca-Cola 2L (Atualizado)');
+assert.equal(explicitEdit.record.price, 7.29);
+assert.equal(explicitEdit.record.stockQty, 8);
+assert.equal(explicitEdit.record.notes, 'Promoção comprada ontem');
+assert.equal(explicitEdit.record.bestSefazAddress, 'Av. Dom João VI, Salvador - BA');
+assert.equal(explicitEdit.record.createdAt, 1000);
+assert.equal(explicitEdit.inventory[1].id, 'inv_b');
 
 console.log('ALL VERIFICATION CHECKS PASSED:', {
   apkProducts: meta.totalApkProducts,

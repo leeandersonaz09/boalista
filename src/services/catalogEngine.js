@@ -990,3 +990,90 @@ export function getInventory(
     categoriesList: Array.from(catSet),
   };
 }
+
+/**
+ * Insere ou atualiza um item no estoque de forma segura, impedindo substituição
+ * automática quando o código de barras (EAN) já existe em outro cadastro.
+ */
+export function upsertInventoryItemSafely(inventory = [], itemInput = {}, now = Date.now()) {
+  const list = Array.isArray(inventory) ? [...inventory] : [];
+  const normBar = (v) => String(v || '').replace(/\D/g, '');
+  const cleanBar = normBar(itemInput?.barcode || '');
+
+  let existingIdx = -1;
+  if (itemInput?.id) {
+    existingIdx = list.findIndex((it) => it.id === itemInput.id);
+    if (cleanBar) {
+      const otherIdx = list.findIndex(
+        (it) => it.id !== itemInput.id && normBar(it?.barcode) === cleanBar
+      );
+      if (otherIdx >= 0) {
+        return {
+          ok: false,
+          duplicate: true,
+          updated: false,
+          existing: list[otherIdx],
+          record: list[otherIdx],
+          inventory: list,
+        };
+      }
+    }
+  } else if (cleanBar) {
+    const dupIdx = list.findIndex((it) => normBar(it?.barcode) === cleanBar);
+    if (dupIdx >= 0) {
+      if (!itemInput?.allowDuplicateOverwrite) {
+        return {
+          ok: false,
+          duplicate: true,
+          updated: false,
+          existing: list[dupIdx],
+          record: list[dupIdx],
+          inventory: list,
+        };
+      }
+      existingIdx = dupIdx;
+    }
+  }
+
+  const existing = existingIdx >= 0 ? list[existingIdx] : null;
+  const priceNum = Number(itemInput?.price);
+  const stockNum = Number(itemInput?.stockQty);
+  const sefazPriceNum = Number(itemInput?.lowestSefazPrice);
+
+  const record = {
+    id: existing?.id || itemInput?.id || `inv_${now}_${Math.floor(Math.random() * 1000)}`,
+    barcode: cleanBar || (itemInput?.barcode === '' && existing ? '' : existing?.barcode || ''),
+    name: String(itemInput?.name || existing?.name || 'Produto').trim(),
+    brand: String(itemInput?.brand ?? existing?.brand ?? '').trim(),
+    imageUrl: itemInput?.imageUrl !== undefined ? (itemInput.imageUrl || null) : (existing?.imageUrl || null),
+    quantity: String(itemInput?.quantity ?? existing?.quantity ?? '').trim(),
+    categories: String(itemInput?.categories ?? existing?.categories ?? 'Mercearia').trim(),
+    price: Number.isFinite(priceNum) && priceNum >= 0 ? Number(priceNum.toFixed(2)) : (existing?.price ?? 0),
+    stockQty: Number.isFinite(stockNum) && stockNum >= 0 ? Math.round(stockNum) : (existing?.stockQty ?? 1),
+    lowestSefazPrice:
+      Number.isFinite(sefazPriceNum) && sefazPriceNum > 0
+        ? Number(sefazPriceNum.toFixed(2))
+        : (existing?.lowestSefazPrice ?? null),
+    bestSefazStore: itemInput?.bestSefazStore ?? existing?.bestSefazStore ?? null,
+    bestSefazAddress: itemInput?.bestSefazAddress ?? existing?.bestSefazAddress ?? null,
+    bestSefazLatitude: itemInput?.bestSefazLatitude ?? existing?.bestSefazLatitude ?? null,
+    bestSefazLongitude: itemInput?.bestSefazLongitude ?? existing?.bestSefazLongitude ?? null,
+    notes: String(itemInput?.notes ?? existing?.notes ?? '').trim(),
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  };
+
+  if (existingIdx >= 0) {
+    list[existingIdx] = record;
+  } else {
+    list.unshift(record);
+  }
+
+  return {
+    ok: true,
+    duplicate: false,
+    updated: existingIdx >= 0,
+    record,
+    inventory: list,
+  };
+}

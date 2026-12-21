@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -52,7 +52,7 @@ function formatMoneyEdit(val) {
   return Number.isFinite(n) && n > 0 ? n.toFixed(2).replace('.', ',') : '';
 }
 
-export default function InventoryScreen({ navigation }) {
+export default function InventoryScreen({ navigation, route }) {
   const { state } = useAppDatabase();
   const userLoc = state.settings?.userLocation || null;
 
@@ -153,6 +153,30 @@ export default function InventoryScreen({ navigation }) {
 
     try {
       const invMatch = databaseService.getInventoryItemByBarcode(clean);
+      if (invMatch) {
+        setScanLoading(false);
+        Alert.alert(
+          'Produto já cadastrado',
+          `"${invMatch.name}" (EAN ${clean}) já está cadastrado no seu estoque.\n\nQtd atual: ${invMatch.stockQty ?? 1} un. • Preço: ${formatCurrencyBRL(invMatch.price)}\n\nOs dados salvos foram mantidos. Deseja abrir para editar?`,
+          [
+            {
+              text: 'Manter e Escanear Outro',
+              style: 'cancel',
+              onPress: () => resetScannerState(),
+            },
+            {
+              text: 'Abrir para Editar',
+              onPress: () => {
+                setScannerVisible(false);
+                resetScannerState();
+                openManualForm(invMatch);
+              },
+            },
+          ]
+        );
+        return;
+      }
+
       const apkMatch = databaseService.findProductByBarcode(clean);
       const multi = await lookupBarcodeMultiSource(clean, userLoc);
 
@@ -268,6 +292,29 @@ export default function InventoryScreen({ navigation }) {
         scanResult.bestSefazLongitude ?? scanResult.sefazOffers?.[0]?.storeInfo?.longitude ?? null,
     });
 
+    if (saved?.duplicate && saved.existing) {
+      Alert.alert(
+        'Produto já cadastrado',
+        `"${saved.existing.name}" (EAN ${saved.existing.barcode || scanResult.barcode}) já está salvo no seu estoque.\n\nQtd atual: ${saved.existing.stockQty ?? 1} un. • Preço: ${formatCurrencyBRL(saved.existing.price)}\n\nOs dados salvos foram mantidos. Deseja abrir para editar?`,
+        [
+          {
+            text: 'Manter e Escanear Outro',
+            style: 'cancel',
+            onPress: () => resetScannerState(),
+          },
+          {
+            text: 'Abrir para Editar',
+            onPress: () => {
+              setScannerVisible(false);
+              resetScannerState();
+              openManualForm(saved.existing);
+            },
+          },
+        ]
+      );
+      return;
+    }
+
     // Salva também cotações SEFAZ-BA retornadas no banco de preços do BoaLista
     if (Array.isArray(scanResult.sefazOffers) && scanResult.sefazOffers.length > 0) {
       const entries = scanResult.sefazOffers.slice(0, 10).map((off) => ({
@@ -330,10 +377,32 @@ export default function InventoryScreen({ navigation }) {
     setFormVisible(true);
   };
 
+  useEffect(() => {
+    const editItemId = route?.params?.editItemId;
+    if (!editItemId) return;
+    const match = (state.inventory || []).find((it) => it.id === editItemId);
+    if (match) {
+      openManualForm(match);
+    }
+    navigation.setParams({ editItemId: undefined });
+  }, [route?.params?.editItemId, state.inventory]);
+
   const handleAutofillByEan = async () => {
     const clean = String(formBarcode || '').replace(/\D/g, '');
     if (!/^\d{8,14}$/.test(clean)) {
       Alert.alert('EAN inválido', 'Informe 8 a 14 dígitos numéricos para autopreencher.');
+      return;
+    }
+    const invMatch = databaseService.getInventoryItemByBarcode(clean);
+    if (invMatch && invMatch.id !== editingId) {
+      Alert.alert(
+        'Produto já cadastrado',
+        `"${invMatch.name}" (EAN ${clean}) já está salvo no seu estoque (${invMatch.stockQty ?? 1} un. • ${formatCurrencyBRL(invMatch.price)}).\n\nOs dados salvos foram mantidos. Deseja abrir para editar?`,
+        [
+          { text: 'Manter como está', style: 'cancel' },
+          { text: 'Abrir para Editar', onPress: () => openManualForm(invMatch) },
+        ]
+      );
       return;
     }
     setAutofilling(true);
@@ -343,13 +412,34 @@ export default function InventoryScreen({ navigation }) {
 
     if (online?.ok || localProd) {
       setFormBarcode(clean);
-      setFormName(online?.name || localProd?.name || formName);
-      setFormBrand(online?.brand || localProd?.brand || formBrand);
-      setFormQty(online?.quantity || formQty);
-      setFormCat(online?.categories || formCat);
-      setFormImageUrl(online?.imageUrl || localProd?.imageUrl || formImageUrl);
-      if (online?.lowestSefazPrice > 0 && !formPrice) {
-        setFormPrice(formatMoneyEdit(online.lowestSefazPrice));
+      if (editingId) {
+        if (!formName.trim() && (online?.name || localProd?.name)) {
+          setFormName(online?.name || localProd?.name);
+        }
+        if (!formBrand.trim() && (online?.brand || localProd?.brand)) {
+          setFormBrand(online?.brand || localProd?.brand);
+        }
+        if (!formQty.trim() && online?.quantity) {
+          setFormQty(online.quantity);
+        }
+        if (!formCat.trim() && online?.categories) {
+          setFormCat(online.categories);
+        }
+        if (!formImageUrl.trim() && (online?.imageUrl || localProd?.imageUrl)) {
+          setFormImageUrl(online?.imageUrl || localProd?.imageUrl);
+        }
+        if (!formPrice.trim() && online?.lowestSefazPrice > 0) {
+          setFormPrice(formatMoneyEdit(online.lowestSefazPrice));
+        }
+      } else {
+        setFormName(online?.name || localProd?.name || formName);
+        setFormBrand(online?.brand || localProd?.brand || formBrand);
+        setFormQty(online?.quantity || formQty);
+        setFormCat(online?.categories || formCat);
+        setFormImageUrl(online?.imageUrl || localProd?.imageUrl || formImageUrl);
+        if (online?.lowestSefazPrice > 0 && !formPrice) {
+          setFormPrice(formatMoneyEdit(online.lowestSefazPrice));
+        }
       }
       Alert.alert(
         'Produto Identificado',
@@ -367,6 +457,19 @@ export default function InventoryScreen({ navigation }) {
       Alert.alert('Nome obrigatório', 'Informe pelo menos o nome do produto.');
       return;
     }
+    const cleanBar = String(formBarcode || '').replace(/\D/g, '');
+    const existingByBar = cleanBar ? databaseService.getInventoryItemByBarcode(cleanBar) : null;
+    if (existingByBar && existingByBar.id !== editingId) {
+      Alert.alert(
+        'Produto já cadastrado',
+        `"${existingByBar.name}" (EAN ${cleanBar}) já está no seu estoque.\n\nOs dados salvos foram mantidos. Deseja abrir o produto existente para editar?`,
+        [
+          { text: 'Manter como está', style: 'cancel' },
+          { text: 'Abrir para Editar', onPress: () => openManualForm(existingByBar) },
+        ]
+      );
+      return;
+    }
     const parsedPrice = formPrice.trim() ? parseDecimalInput(formPrice) : 0;
     if (formPrice.trim() && parsedPrice === null) {
       Alert.alert('Preço inválido', 'Digite um valor como 12,90.');
@@ -374,9 +477,9 @@ export default function InventoryScreen({ navigation }) {
     }
     const stockQty = Math.max(0, parseInt(formStock || '1', 10) || 0);
 
-    await databaseService.saveInventoryItem({
+    const res = await databaseService.saveInventoryItem({
       id: editingId || undefined,
-      barcode: formBarcode.trim(),
+      barcode: cleanBar,
       name: formName.trim(),
       brand: formBrand.trim(),
       quantity: formQty.trim(),
@@ -386,6 +489,17 @@ export default function InventoryScreen({ navigation }) {
       stockQty,
       notes: formNotes.trim(),
     });
+    if (res?.duplicate && res.existing) {
+      Alert.alert(
+        'Produto já cadastrado',
+        `"${res.existing.name}" (EAN ${cleanBar}) já está no seu estoque.\n\nOs dados salvos foram mantidos. Deseja abrir o produto existente para editar?`,
+        [
+          { text: 'Manter como está', style: 'cancel' },
+          { text: 'Abrir para Editar', onPress: () => openManualForm(res.existing) },
+        ]
+      );
+      return;
+    }
     setFormVisible(false);
   };
 

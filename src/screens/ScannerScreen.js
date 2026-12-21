@@ -44,6 +44,7 @@ export default function ScannerScreen({ navigation, route }) {
 
   // Modal de Cadastro Manual (botão flutuante +)
   const [registerModalVisible, setRegisterModalVisible] = useState(false);
+  const [regEditingId, setRegEditingId] = useState(null);
   const [regBarcode, setRegBarcode] = useState('');
   const [regName, setRegName] = useState('');
   const [regBrand, setRegBrand] = useState('');
@@ -166,6 +167,7 @@ export default function ScannerScreen({ navigation, route }) {
       activeTab === 'type' && String(typedCode || '').trim().length >= 8
         ? String(typedCode).replace(/\D/g, '')
         : '';
+    setRegEditingId(null);
     setRegBarcode(prefillCode);
     setRegName('');
     setRegBrand('');
@@ -178,8 +180,29 @@ export default function ScannerScreen({ navigation, route }) {
     setRegisterModalVisible(true);
   };
 
+  const openRegisterModalWithExisting = (invItem) => {
+    if (!invItem) return;
+    setScannedLock(true);
+    setRegEditingId(invItem.id || null);
+    setRegBarcode(invItem.barcode || '');
+    setRegName(invItem.name || '');
+    setRegBrand(invItem.brand || '');
+    setRegQty(invItem.quantity || '');
+    setRegCategory(invItem.categories || 'Mercearia');
+    setRegPrice(
+      Number(invItem.price) > 0
+        ? Number(invItem.price).toFixed(2).replace('.', ',')
+        : ''
+    );
+    setRegStock(String(invItem.stockQty ?? 1));
+    setRegNotes(invItem.notes || '');
+    setRegAutofilling(false);
+    setRegisterModalVisible(true);
+  };
+
   const closeRegisterModal = () => {
     setRegisterModalVisible(false);
+    setRegEditingId(null);
     setScannedLock(false);
   };
 
@@ -189,18 +212,51 @@ export default function ScannerScreen({ navigation, route }) {
       Alert.alert('EAN inválido', 'Informe 8 a 14 dígitos numéricos para buscar o produto.');
       return;
     }
+    const invMatch = databaseService.getInventoryItemByBarcode(clean);
+    if (invMatch && invMatch.id !== regEditingId) {
+      Alert.alert(
+        'Produto já cadastrado',
+        `"${invMatch.name}" (EAN ${clean}) já está salvo no seu estoque (${invMatch.stockQty ?? 1} un. • R$ ${Number(invMatch.price || 0).toFixed(2).replace('.', ',')}).\n\nOs dados salvos foram mantidos. Deseja abrir para editar?`,
+        [
+          { text: 'Manter como está', style: 'cancel' },
+          {
+            text: 'Abrir para Editar',
+            onPress: () => openRegisterModalWithExisting(invMatch),
+          },
+        ]
+      );
+      return;
+    }
     setRegAutofilling(true);
     try {
       const localProd = databaseService.findProductByBarcode(clean)?.product || null;
       const online = await lookupBarcodeMultiSource(clean, databaseService.getUserLocation());
       if (online?.ok || localProd) {
         setRegBarcode(clean);
-        setRegName(online?.name || localProd?.name || regName);
-        setRegBrand(online?.brand || localProd?.brand || regBrand);
-        setRegQty(online?.quantity || regQty);
-        setRegCategory(online?.categories || regCategory);
-        if (online?.lowestSefazPrice > 0 && !regPrice) {
-          setRegPrice(Number(online.lowestSefazPrice).toFixed(2).replace('.', ','));
+        if (regEditingId) {
+          if (!regName.trim() && (online?.name || localProd?.name)) {
+            setRegName(online?.name || localProd?.name);
+          }
+          if (!regBrand.trim() && (online?.brand || localProd?.brand)) {
+            setRegBrand(online?.brand || localProd?.brand);
+          }
+          if (!regQty.trim() && online?.quantity) {
+            setRegQty(online.quantity);
+          }
+          if (!regCategory.trim() && online?.categories) {
+            setRegCategory(online.categories);
+          }
+          if (!regPrice.trim() && online?.lowestSefazPrice > 0) {
+            setRegPrice(Number(online.lowestSefazPrice).toFixed(2).replace('.', ','));
+          }
+        } else {
+          setRegName(online?.name || localProd?.name || regName);
+          setRegBrand(online?.brand || localProd?.brand || regBrand);
+          setRegQty(online?.quantity || regQty);
+          setRegCategory(online?.categories || regCategory);
+          if (online?.lowestSefazPrice > 0 && !regPrice) {
+            setRegPrice(Number(online.lowestSefazPrice).toFixed(2).replace('.', ','));
+          }
         }
         Alert.alert(
           'Produto Identificado',
@@ -226,6 +282,22 @@ export default function ScannerScreen({ navigation, route }) {
       return;
     }
     const cleanBar = String(regBarcode || '').replace(/\D/g, '');
+    const existingByBar = cleanBar ? databaseService.getInventoryItemByBarcode(cleanBar) : null;
+    if (existingByBar && existingByBar.id !== regEditingId) {
+      Alert.alert(
+        'Produto já cadastrado',
+        `"${existingByBar.name}" (EAN ${cleanBar}) já está salvo no seu estoque (${existingByBar.stockQty ?? 1} un. • R$ ${Number(existingByBar.price || 0).toFixed(2).replace('.', ',')}).\n\nOs dados salvos foram mantidos. Deseja abrir para editar?`,
+        [
+          { text: 'Manter como está', style: 'cancel' },
+          {
+            text: 'Abrir para Editar',
+            onPress: () => openRegisterModalWithExisting(existingByBar),
+          },
+        ]
+      );
+      return;
+    }
+
     const priceClean = String(regPrice || '').replace(/[^\d.,]/g, '').trim();
     const priceNormalized =
       priceClean.includes(',') && priceClean.includes('.')
@@ -238,6 +310,7 @@ export default function ScannerScreen({ navigation, route }) {
     }
     const parsedStock = Math.max(0, parseInt(regStock || '1', 10) || 1);
     const saved = await databaseService.saveInventoryItem({
+      id: regEditingId || undefined,
       barcode: cleanBar,
       name: regName.trim(),
       brand: regBrand.trim(),
@@ -247,6 +320,21 @@ export default function ScannerScreen({ navigation, route }) {
       stockQty: parsedStock,
       notes: regNotes.trim(),
     });
+
+    if (saved?.duplicate && saved.existing) {
+      Alert.alert(
+        'Produto já cadastrado',
+        `"${saved.existing.name}" (EAN ${cleanBar}) já está salvo no seu estoque.\n\nOs dados salvos foram mantidos. Deseja abrir para editar?`,
+        [
+          { text: 'Manter como está', style: 'cancel' },
+          {
+            text: 'Abrir para Editar',
+            onPress: () => openRegisterModalWithExisting(saved.existing),
+          },
+        ]
+      );
+      return;
+    }
 
     const stores = databaseService.getStores();
     let catalogProdId = null;
@@ -266,7 +354,7 @@ export default function ScannerScreen({ navigation, route }) {
       if (catalogProdId) {
         await databaseService.recordScanHistory(catalogProdId, cleanBar);
       }
-    } else {
+    } else if (!regEditingId) {
       const created = await databaseService.addCustomProduct({
         name: regName.trim(),
         barcode: '',
@@ -278,6 +366,7 @@ export default function ScannerScreen({ navigation, route }) {
     }
 
     setRegisterModalVisible(false);
+    setRegEditingId(null);
     setScannedLock(false);
     Alert.alert(
       saved.updated ? 'Produto Atualizado' : 'Produto Cadastrado',
@@ -610,7 +699,9 @@ export default function ScannerScreen({ navigation, route }) {
         <View style={styles.regModalOverlay}>
           <View style={styles.regModalCard}>
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Cadastrar Produto</Text>
+              <Text style={styles.modalTitle}>
+                {regEditingId ? 'Editar Produto no Estoque' : 'Cadastrar Produto'}
+              </Text>
               <TouchableOpacity onPress={closeRegisterModal}>
                 <Ionicons name="close" size={24} color={colors.textSecondary} />
               </TouchableOpacity>

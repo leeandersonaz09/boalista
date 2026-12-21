@@ -247,8 +247,29 @@ export default function ProductDetailScreen({ route, navigation }) {
           <TouchableOpacity
             style={styles.inventorySaveBtn}
             onPress={async () => {
+              const existing = displayBarcode
+                ? databaseService.getInventoryItemByBarcode(displayBarcode)
+                : null;
+              if (existing) {
+                Alert.alert(
+                  'Produto já cadastrado',
+                  `"${existing.name}" já está salvo no seu estoque (${existing.stockQty ?? 1} un. • ${formatCurrencyBRL(existing.price)}).\n\nOs dados salvos foram mantidos. Deseja abrir para editar?`,
+                  [
+                    { text: 'Manter como está', style: 'cancel' },
+                    {
+                      text: 'Abrir para Editar',
+                      onPress: () =>
+                        navigation.navigate('MainTabs', {
+                          screen: 'EstoqueTab',
+                          params: { editItemId: existing.id },
+                        }),
+                    },
+                  ]
+                );
+                return;
+              }
               const bestStore = details.prices[0]?.store;
-              await databaseService.saveInventoryItem({
+              const saved = await databaseService.saveInventoryItem({
                 barcode: displayBarcode || '',
                 name: details.product.name,
                 brand: details.product.brand || '',
@@ -259,6 +280,24 @@ export default function ProductDetailScreen({ route, navigation }) {
                 lowestSefazPrice: details.lowestPrice || null,
                 bestSefazStore: bestStore ? bestStore.groupName : null,
               });
+              if (saved?.duplicate && saved.existing) {
+                Alert.alert(
+                  'Produto já cadastrado',
+                  `"${saved.existing.name}" já está salvo no seu estoque.\n\nOs dados salvos foram mantidos. Deseja abrir para editar?`,
+                  [
+                    { text: 'Manter como está', style: 'cancel' },
+                    {
+                      text: 'Abrir para Editar',
+                      onPress: () =>
+                        navigation.navigate('MainTabs', {
+                          screen: 'EstoqueTab',
+                          params: { editItemId: saved.existing.id },
+                        }),
+                    },
+                  ]
+                );
+                return;
+              }
               Alert.alert('Salvo no Estoque', `"${details.product.name}" foi adicionado à aba Estoque.`);
             }}
           >

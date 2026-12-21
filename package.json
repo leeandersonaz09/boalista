@@ -1,6 +1,6 @@
 {
   "name": "boalista-clone",
-  "version": "2.6.3",
+  "version": "2.6.4",
   "description": "BoaLista - Comparador de preços de supermercado offline-first com leitura de código de barras e raspagem varejista (Expo React Native)",
   "main": "index.js",
   "license": "MIT",

@@ -16,6 +16,7 @@ import {
   getCoupons,
   getInvoices,
   getInventory,
+  upsertInventoryItemSafely,
   buildSeedInventory,
   getAvailableCities,
   compareShopListAcrossStores,
@@ -1381,46 +1382,23 @@ export const databaseService = {
   async saveInventoryItem(itemInput = {}) {
     const now = Date.now();
     const cleanBar = normalizeBarcode(itemInput.barcode || '');
-    const inventory = [...(appState.inventory || [])];
-    const existingIdx = itemInput.id
-      ? inventory.findIndex((it) => it.id === itemInput.id)
-      : cleanBar
-        ? inventory.findIndex((it) => normalizeBarcode(it?.barcode) === cleanBar)
-        : -1;
+    const res = upsertInventoryItemSafely(
+      appState.inventory || [],
+      { ...itemInput, barcode: cleanBar },
+      now
+    );
 
-    const existing = existingIdx >= 0 ? inventory[existingIdx] : null;
-    const priceNum = Number(itemInput.price);
-    const stockNum = Number(itemInput.stockQty);
-    const sefazPriceNum = Number(itemInput.lowestSefazPrice);
-
-    const record = {
-      id: existing?.id || itemInput.id || `inv_${now}_${Math.floor(Math.random() * 1000)}`,
-      barcode: cleanBar || existing?.barcode || '',
-      name: String(itemInput.name || existing?.name || 'Produto').trim(),
-      brand: String(itemInput.brand ?? existing?.brand ?? '').trim(),
-      imageUrl: itemInput.imageUrl || existing?.imageUrl || null,
-      quantity: String(itemInput.quantity ?? existing?.quantity ?? '').trim(),
-      categories: String(itemInput.categories ?? existing?.categories ?? 'Mercearia').trim(),
-      price: Number.isFinite(priceNum) && priceNum >= 0 ? Number(priceNum.toFixed(2)) : (existing?.price ?? 0),
-      stockQty: Number.isFinite(stockNum) && stockNum >= 0 ? Math.round(stockNum) : (existing?.stockQty ?? 1),
-      lowestSefazPrice:
-        Number.isFinite(sefazPriceNum) && sefazPriceNum > 0
-          ? Number(sefazPriceNum.toFixed(2))
-          : (existing?.lowestSefazPrice ?? null),
-      bestSefazStore: itemInput.bestSefazStore ?? existing?.bestSefazStore ?? null,
-      bestSefazAddress: itemInput.bestSefazAddress ?? existing?.bestSefazAddress ?? null,
-      bestSefazLatitude: itemInput.bestSefazLatitude ?? existing?.bestSefazLatitude ?? null,
-      bestSefazLongitude: itemInput.bestSefazLongitude ?? existing?.bestSefazLongitude ?? null,
-      notes: String(itemInput.notes ?? existing?.notes ?? '').trim(),
-      createdAt: existing?.createdAt || now,
-      updatedAt: now,
-    };
-
-    if (existingIdx >= 0) {
-      inventory[existingIdx] = record;
-    } else {
-      inventory.unshift(record);
+    if (res.duplicate) {
+      return {
+        ok: false,
+        duplicate: true,
+        updated: false,
+        existing: res.existing,
+        record: res.existing,
+      };
     }
+
+    const { record, inventory } = res;
 
     // Sincroniza também com customProducts se o código ainda não estiver no catálogo local
     let customProducts = [...(appState.customProducts || [])];
@@ -1448,7 +1426,12 @@ export const databaseService = {
     }
 
     await persistState({ ...appState, inventory, customProducts });
-    return { record, updated: existingIdx >= 0 };
+    return {
+      ok: true,
+      duplicate: false,
+      updated: res.updated,
+      record,
+    };
   },
 
   async updateInventoryItem(id, patch = {}) {
