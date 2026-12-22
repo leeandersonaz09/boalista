@@ -12,9 +12,10 @@ import {
   Alert,
   Platform,
   Linking,
+  KeyboardAvoidingView,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { WebView } from 'react-native-webview';
 import * as Clipboard from 'expo-clipboard';
@@ -33,6 +34,7 @@ import {
   exportInvoicesToExcelFile,
   exportInvoicesToCsvFile,
   exportInvoicesToHtmlFile,
+  exportInvoicesToDanfePdfFile,
 } from '../services/excelExportService';
 import { inferStoreGroupId } from '../services/locationService';
 import { useAppDatabase } from '../hooks/useAppDatabase';
@@ -298,6 +300,8 @@ function parseMoneyInput(str) {
 
 export default function InvoicesScreen() {
   const { state } = useAppDatabase();
+  const insets = useSafeAreaInsets();
+  const modalBottomPad = Math.max(22, insets.bottom + 14);
   const userLoc = state.settings?.userLocation || null;
 
   const [query, setQuery] = useState('');
@@ -734,11 +738,13 @@ export default function InvoicesScreen() {
     await new Promise((r) => setTimeout(r, 180));
     try {
       const res =
-        kind === 'csv'
-          ? await exportInvoicesToCsvFile(listToExport, prefix)
-          : kind === 'html'
-            ? await exportInvoicesToHtmlFile(listToExport, prefix)
-            : await exportInvoicesToExcelFile(listToExport, prefix);
+        kind === 'pdf'
+          ? await exportInvoicesToDanfePdfFile(listToExport, prefix)
+          : kind === 'csv'
+            ? await exportInvoicesToCsvFile(listToExport, prefix)
+            : kind === 'html'
+              ? await exportInvoicesToHtmlFile(listToExport, prefix)
+              : await exportInvoicesToExcelFile(listToExport, prefix);
       if (!res.ok) {
         Alert.alert('Lista vazia', res.error);
       } else if (Platform.OS === 'web') {
@@ -823,13 +829,13 @@ export default function InvoicesScreen() {
       {/* Cabeçalho */}
       <View style={styles.header}>
         <View style={styles.headerRow}>
-          <View>
-            <Text style={styles.headerBrand}>Notas Fiscais</Text>
-            <Text style={styles.headerSub}>Scanner QR / Barras • Excel (.xlsx) • Offline</Text>
+          <View style={{ flex: 1, minWidth: 0, paddingRight: 8 }}>
+            <Text style={styles.headerBrand} numberOfLines={1}>Notas Fiscais</Text>
+            <Text style={styles.headerSub} numberOfLines={1}>QR Code • DANFE PDF • Excel</Text>
           </View>
           <View style={styles.headerActions}>
             <TouchableOpacity style={styles.headerActionBtn} onPress={openScanner}>
-              <Ionicons name="qr-code-outline" size={16} color={colors.white} />
+              <Ionicons name="qr-code-outline" size={15} color={colors.white} />
               <Text style={styles.headerActionText}>Escanear</Text>
             </TouchableOpacity>
             <TouchableOpacity
@@ -840,7 +846,7 @@ export default function InvoicesScreen() {
                 setExportModalVisible(true);
               }}
             >
-              <Ionicons name="document-text" size={15} color={colors.primaryDark} />
+              <Ionicons name="document-text" size={14} color={colors.primaryDark} />
               <Text style={[styles.headerActionText, { color: colors.primaryDark }]}>Exportar</Text>
             </TouchableOpacity>
           </View>
@@ -1009,7 +1015,7 @@ export default function InvoicesScreen() {
       {/* Modal 1: Câmera QR / Código de Barras da Nota */}
       <Modal visible={scannerVisible} transparent animationType="slide">
         <View style={styles.modalOverlay}>
-          <View style={[styles.modalCard, { maxHeight: '90%' }]}>
+          <View style={[styles.modalCard, { maxHeight: '90%', paddingBottom: modalBottomPad }]}>
             <View style={styles.modalHeaderRow}>
               <Text style={styles.modalTitle}>Escâner de Nota Fiscal</Text>
               <TouchableOpacity onPress={() => setScannerVisible(false)}>
@@ -1133,18 +1139,26 @@ export default function InvoicesScreen() {
 
       {/* Modal 2: Conferir / Editar / Salvar Nota Fiscal */}
       <Modal visible={formVisible} transparent animationType="slide">
-        <View style={styles.modalOverlay}>
-          <View style={[styles.modalCard, { maxHeight: '92%' }]}>
-            <View style={styles.modalHeaderRow}>
-              <Text style={styles.modalTitle}>
-                {draft.id ? 'Editar Nota Fiscal' : 'Conferir e Salvar Nota'}
-              </Text>
-              <TouchableOpacity onPress={() => setFormVisible(false)}>
-                <Ionicons name="close" size={24} color={colors.textSecondary} />
-              </TouchableOpacity>
-            </View>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          style={{ flex: 1 }}
+        >
+          <View style={styles.modalOverlay}>
+            <View style={[styles.modalCard, { maxHeight: '92%', paddingBottom: modalBottomPad }]}>
+              <View style={styles.modalHeaderRow}>
+                <Text style={styles.modalTitle}>
+                  {draft.id ? 'Editar Nota Fiscal' : 'Conferir e Salvar Nota'}
+                </Text>
+                <TouchableOpacity onPress={() => setFormVisible(false)}>
+                  <Ionicons name="close" size={24} color={colors.textSecondary} />
+                </TouchableOpacity>
+              </View>
 
-            <ScrollView showsVerticalScrollIndicator={false}>
+              <ScrollView
+                showsVerticalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={{ paddingBottom: 12 }}
+              >
               <View style={styles.statusBanner}>
                 <Ionicons name="information-circle" size={16} color={colors.primaryDark} />
                 <Text style={styles.statusBannerText}>
@@ -1416,22 +1430,26 @@ export default function InvoicesScreen() {
                 </View>
               ))}
 
+            </ScrollView>
+
+            <View style={styles.pinnedModalFooter}>
               <TouchableOpacity
-                style={[styles.primaryBtn, { marginTop: 14, marginBottom: 8 }]}
+                style={styles.primaryBtn}
                 onPress={handleSaveDraft}
               >
                 <Text style={styles.primaryBtnText}>Salvar Nota na Lista</Text>
               </TouchableOpacity>
-            </ScrollView>
+            </View>
+            </View>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
 
       {/* Modal 3: Detalhes da Nota Fiscal */}
       <Modal visible={Boolean(detailInvoice)} transparent animationType="slide">
         <View style={styles.modalOverlay}>
           {detailInvoice && (
-            <View style={[styles.modalCard, { maxHeight: '90%' }]}>
+            <View style={[styles.modalCard, { maxHeight: '90%', paddingBottom: modalBottomPad }]}>
               <View style={styles.modalHeaderRow}>
                 <Text style={styles.modalTitle} numberOfLines={1}>
                   {detailInvoice.storeName}
@@ -1441,7 +1459,10 @@ export default function InvoicesScreen() {
                 </TouchableOpacity>
               </View>
 
-              <ScrollView showsVerticalScrollIndicator={false}>
+              <ScrollView
+                showsVerticalScrollIndicator={false}
+                contentContainerStyle={{ paddingBottom: 12 }}
+              >
                 <View style={styles.detailTotalBox}>
                   <Text style={styles.detailTotalLabel}>Valor Total da Nota</Text>
                   <Text style={styles.detailTotalValue}>
@@ -1523,7 +1544,27 @@ export default function InvoicesScreen() {
                   </View>
                 )}
 
+              </ScrollView>
+
+              <View style={styles.pinnedModalFooter}>
                 <View style={styles.detailActionsGrid}>
+                  <TouchableOpacity
+                    style={[styles.detailActionPrimary, { backgroundColor: '#B91C1C' }]}
+                    onPress={() => {
+                      const target = detailInvoice;
+                      setDetailInvoice(null);
+                      runInvoiceExport(
+                        'pdf',
+                        [target],
+                        `danfe_${target.number || target.id}`,
+                        'explicit'
+                      );
+                    }}
+                  >
+                    <Ionicons name="document-outline" size={16} color={colors.white} />
+                    <Text style={styles.detailActionPrimaryText}>DANFE (.pdf)</Text>
+                  </TouchableOpacity>
+
                   <TouchableOpacity
                     style={styles.detailActionPrimary}
                     onPress={() => {
@@ -1532,12 +1573,28 @@ export default function InvoicesScreen() {
                       runInvoiceExport(
                         'xlsx',
                         [target],
-                        `nota_${target.number || target.id}`
+                        `nota_${target.number || target.id}`,
+                        'explicit'
                       );
                     }}
                   >
-                    <Ionicons name="document-text" size={16} color={colors.white} />
-                    <Text style={styles.detailActionPrimaryText}>Exportar Nota (.xlsx)</Text>
+                    <Ionicons name="grid-outline" size={16} color={colors.white} />
+                    <Text style={styles.detailActionPrimaryText}>Excel (.xlsx)</Text>
+                  </TouchableOpacity>
+                </View>
+
+                <View style={[styles.detailActionsGrid, { marginBottom: 0 }]}>
+                  <TouchableOpacity
+                    style={styles.detailActionSec}
+                    onPress={() => {
+                      const target = detailInvoice;
+                      setDetailInvoice(null);
+                      setDraft(draftFromInvoice(target));
+                      setFormVisible(true);
+                    }}
+                  >
+                    <Ionicons name="create-outline" size={15} color={colors.primaryDark} />
+                    <Text style={styles.detailActionSecText}>Editar</Text>
                   </TouchableOpacity>
 
                   {(detailInvoice.qrUrl || detailInvoice.accessKey) && !detailInvoice.items?.length ? (
@@ -1551,43 +1608,28 @@ export default function InvoicesScreen() {
                         openInteractiveSefazModal(target);
                       }}
                     >
-                      <Ionicons name="cloud-download-outline" size={16} color={colors.primaryDark} />
-                      <Text style={styles.detailActionSecText}>Importar Itens</Text>
+                      <Ionicons name="cloud-download-outline" size={15} color={colors.primaryDark} />
+                      <Text style={styles.detailActionSecText}>Importar</Text>
                     </TouchableOpacity>
                   ) : detailInvoice.qrUrl ? (
                     <TouchableOpacity
                       style={styles.detailActionSec}
                       onPress={() => Linking.openURL(detailInvoice.qrUrl).catch(() => {})}
                     >
-                      <Ionicons name="open-outline" size={16} color={colors.primaryDark} />
+                      <Ionicons name="open-outline" size={15} color={colors.primaryDark} />
                       <Text style={styles.detailActionSecText}>Abrir SEFAZ</Text>
                     </TouchableOpacity>
                   ) : null}
-                </View>
-
-                <View style={styles.detailActionsGrid}>
-                  <TouchableOpacity
-                    style={styles.detailActionSec}
-                    onPress={() => {
-                      const target = detailInvoice;
-                      setDetailInvoice(null);
-                      setDraft(draftFromInvoice(target));
-                      setFormVisible(true);
-                    }}
-                  >
-                    <Ionicons name="create-outline" size={16} color={colors.primaryDark} />
-                    <Text style={styles.detailActionSecText}>Editar Dados</Text>
-                  </TouchableOpacity>
 
                   <TouchableOpacity
                     style={styles.detailActionDel}
                     onPress={() => handleDeleteInvoice(detailInvoice)}
                   >
-                    <Ionicons name="trash-outline" size={16} color={colors.red} />
+                    <Ionicons name="trash-outline" size={15} color={colors.red} />
                     <Text style={[styles.detailActionSecText, { color: colors.red }]}>Excluir</Text>
                   </TouchableOpacity>
                 </View>
-              </ScrollView>
+              </View>
             </View>
           )}
         </View>
@@ -1627,6 +1669,19 @@ export default function InvoicesScreen() {
                 </TouchableOpacity>
               </View>
             )}
+
+            <TouchableOpacity
+              style={[styles.exportOptionBtn, { borderColor: '#FECACA', backgroundColor: '#FEF2F2' }]}
+              disabled={exporting}
+              onPress={() => runInvoiceExport('pdf', summary.list, 'danfe_boalista')}
+            >
+              <Ionicons name="document-attach" size={20} color="#B91C1C" />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.exportOptTitle}>DANFE Estilo NF-e (.pdf)</Text>
+                <Text style={styles.exportOptSub}>Espelho A4 padrão NF-e com código de barras, chave e itens</Text>
+              </View>
+              <Ionicons name="chevron-forward" size={18} color={colors.textTertiary} />
+            </TouchableOpacity>
 
             <TouchableOpacity
               style={styles.exportOptionBtn}
@@ -1799,17 +1854,17 @@ const styles = StyleSheet.create({
   },
   headerBrand: { fontSize: 22, fontWeight: '900', color: colors.white, letterSpacing: -0.4 },
   headerSub: { fontSize: 11, fontWeight: '700', color: colors.primarySoft, letterSpacing: 0.3 },
-  headerActions: { flexDirection: 'row', gap: 6 },
+  headerActions: { flexDirection: 'row', gap: 6, flexShrink: 0 },
   headerActionBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
+    gap: 4,
     backgroundColor: colors.primaryDark,
-    paddingHorizontal: 10,
+    paddingHorizontal: 9,
     paddingVertical: 7,
     borderRadius: radius.full,
   },
-  headerActionText: { color: colors.white, fontSize: 12, fontWeight: '800' },
+  headerActionText: { color: colors.white, fontSize: 11.5, fontWeight: '800' },
   searchWrap: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -2127,6 +2182,13 @@ const styles = StyleSheet.create({
   itemLineSub: { fontSize: 11, color: colors.textSecondary },
   itemLineTotal: { fontSize: 13, fontWeight: '800', color: colors.primaryDark },
   detailActionsGrid: { flexDirection: 'row', gap: 8, marginBottom: 8 },
+  pinnedModalFooter: {
+    borderTopWidth: 1,
+    borderTopColor: colors.divider,
+    paddingTop: 10,
+    marginTop: 4,
+    backgroundColor: colors.white,
+  },
   detailActionPrimary: {
     flex: 1,
     flexDirection: 'row',

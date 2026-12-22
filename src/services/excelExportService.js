@@ -8,6 +8,9 @@ import { Platform } from 'react-native';
 import * as FileSystem from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import * as XLSX from 'xlsx';
+import { generateDanfePdfBase64 } from './danfePdfService';
+
+export { generateDanfePdfBase64 };
 
 function toNum(v) {
   if (typeof v === 'string') {
@@ -757,6 +760,22 @@ export async function exportInvoicesToHtmlFile(invoices = [], filenamePrefix = '
     dialogTitle: 'Relatório Visual A4 das Notas Fiscais',
   });
   return { ...res, totalRows: invoices.length };
+}
+
+export async function exportInvoicesToDanfePdfFile(invoices = [], filenamePrefix = 'danfe_boalista') {
+  if (!Array.isArray(invoices) || invoices.length === 0) {
+    return { ok: false, error: 'Adicione ou escaneie pelo menos 1 nota fiscal antes de exportar.' };
+  }
+  const { base64, filename, pageCount, totalRows, totalValue } = generateDanfePdfBase64(invoices, filenamePrefix);
+  const res = await saveAndShareExportedFile({
+    content: base64,
+    isBase64: true,
+    mimeType: 'application/pdf',
+    filename,
+    dialogTitle: 'Exportar DANFE / Nota Fiscal (.pdf)',
+    uti: 'com.adobe.pdf',
+  });
+  return { ...res, pageCount, totalRows, totalValue };
 }
 
 /* ============================================================================

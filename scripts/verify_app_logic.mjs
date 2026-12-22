@@ -101,6 +101,12 @@ const {
 } = loadSrcModule('src/services/invoiceService.js');
 
 const {
+  generateDanfePdfBase64: generateDanfePdfFromService,
+  encodeCode128C,
+} = loadSrcModule('src/services/danfePdfService.js');
+
+const {
+  generateDanfePdfBase64,
   generateInvoicesExcelBase64,
   generateInvoicesCsv,
   generateInvoicesHtmlReport,
@@ -1344,6 +1350,109 @@ const nfe55Key = withValidDv('2926119320976505579555001000086666104857917');
 assert.ok(
   buildSefazLookupUrl(nfe55Key, '', 'BA').includes('nfe.fazenda.gov.br/portal/consultaRecaptcha.aspx')
 );
+
+// Teste 20: DANFE NF-e/NFC-e PDF vetorial puro JS (Code128C, xref byte-accurate, 8 itens e multipágina)
+assert.equal(generateDanfePdfBase64, generateDanfePdfFromService, 'excelExportService deve re-exportar generateDanfePdfBase64');
+
+const wmsKey = '29261193209765055795655180000866661048579171';
+const bcBits = encodeCode128C(wmsKey);
+assert.ok(bcBits.length > 200, 'Code128C da chave 44 dígitos deve gerar barras');
+assert.ok(bcBits.startsWith('11010011100'), 'Code128C deve iniciar com START_C (11010011100)');
+assert.ok(bcBits.endsWith('1100011101011'), 'Code128C deve terminar com STOP (1100011101011)');
+assert.ok(/^[01]+$/.test(bcBits), 'Code128C deve conter apenas 0 e 1');
+
+function decodeBase64ToLatin1(b64) {
+  return Buffer.from(b64, 'base64').toString('latin1');
+}
+
+function assertValidPdfXref(pdfText) {
+  assert.ok(pdfText.startsWith('%PDF-1.4\n'), 'PDF deve iniciar com %PDF-1.4');
+  assert.ok(pdfText.endsWith('%%EOF\n'), 'PDF deve terminar com %%EOF');
+  const startXrefMatch = pdfText.match(/startxref\n(\d+)\n%%EOF\n$/);
+  assert.ok(startXrefMatch, 'PDF deve conter startxref válido');
+  const xrefPos = Number(startXrefMatch[1]);
+  assert.equal(pdfText.slice(xrefPos, xrefPos + 5), 'xref\n', 'startxref deve apontar exatamente para xref\\n');
+  const xrefSection = pdfText.slice(xrefPos).match(/^xref\n0 (\d+)\n([\s\S]*?)trailer\n/);
+  assert.ok(xrefSection, 'Tabela xref deve ser válida');
+  const count = Number(xrefSection[1]);
+  const entries = xrefSection[2].replace(/\n$/, '').split('\n');
+  assert.equal(entries.length, count, 'Contagem de entradas xref deve bater com Size');
+  assert.equal(entries[0], '0000000000 65535 f ');
+  for (let i = 1; i < count; i++) {
+    const m = entries[i].match(/^(\d{10}) 00000 n $/);
+    assert.ok(m, `Entrada xref ${i} deve ter formato exato de 20 bytes`);
+    const offset = Number(m[1]);
+    assert.ok(
+      pdfText.slice(offset, offset + `${i} 0 obj\n`.length) === `${i} 0 obj\n`,
+      `Offset xref ${i} (${offset}) deve apontar exatamente para "${i} 0 obj\\n"`
+    );
+  }
+}
+
+const wmsInvoice = {
+  id: 'nf_wms_86666',
+  accessKey: wmsKey,
+  model: 'NFC-e',
+  number: '86666',
+  series: '518',
+  storeName: 'WMS SUPERMERCADOS DO BRASIL LTDA',
+  cnpj: '93.209.765/0557-95',
+  city: 'SALVADOR',
+  state: 'BA',
+  category: 'Atacarejo',
+  issueDate: '21/11/2026',
+  issueTime: '09:10:31',
+  paymentMethod: 'Cartão Crédito',
+  totalValue: 544.54,
+  subtotalValue: 555.34,
+  discountValue: 10.8,
+  itemsCount: 8,
+  sourceStatus: 'sefaz_ok',
+  qrUrl: `http://nfe.sefaz.ba.gov.br/servicos/nfce/qrcode.aspx?p=${wmsKey}|2|1|1|HASH`,
+  items: [
+    { code: 'AR025071', name: 'AGUA M.INDAIA C/GAS', unit: 'UND9', qty: 36, unitPrice: 1.69, total: 60.84 },
+    { code: 'AR065152', name: 'CREME FERRERO NUTELL', unit: 'CXA1', qty: 1, unitPrice: 109.0, total: 109.0 },
+    { code: 'AR081970', name: 'SUCO YULO', unit: 'UND9', qty: 24, unitPrice: 1.29, total: 30.96 },
+    { code: 'AR081969', name: 'SUCO YULO F.CITRICAS', unit: 'UND9', qty: 36, unitPrice: 1.45, total: 52.2 },
+    { code: 'AR035532', name: 'SUCO MARATA NECTAR', unit: 'CXA1', qty: 1, unitPrice: 56.28, total: 56.28 },
+    { code: 'AR055097', name: 'SUCO MARATA NECTAR', unit: 'CXA1', qty: 1, unitPrice: 56.28, total: 56.28 },
+    { code: 'AR045789', name: 'PAO INTEGRAL LIMIAR', unit: 'CXA1', qty: 10, unitPrice: 6.99, total: 69.9 },
+    { code: 'AR063326', name: 'BOMBOM LACTA', unit: 'UND9', qty: 12, unitPrice: 9.99, total: 119.88 },
+  ],
+};
+
+const danfeSingle = generateDanfePdfBase64([wmsInvoice], 'danfe_wms_86666');
+assert.ok(danfeSingle.filename.endsWith('.pdf'));
+assert.equal(danfeSingle.pageCount, 1);
+assert.equal(danfeSingle.totalRows, 1);
+assert.equal(danfeSingle.totalValue, 544.54);
+const singlePdfText = decodeBase64ToLatin1(danfeSingle.base64);
+assertValidPdfXref(singlePdfText);
+assert.ok(singlePdfText.includes('DANFE'));
+assert.ok(singlePdfText.includes('WMS SUPERMERCADOS'));
+assert.ok(singlePdfText.includes('000.086.666'));
+assert.ok(singlePdfText.includes('544,54'));
+assert.ok(singlePdfText.includes('AGUA M.INDAIA'));
+assert.ok(singlePdfText.includes(' re f'), 'PDF deve conter barras vetoriais Code128C (re f)');
+
+const items35 = Array.from({ length: 35 }, (_, idx) => ({
+  code: `P${String(idx + 1).padStart(5, '0')}`,
+  name: `PRODUTO DE TESTE MULTIPAGINA NUMERO ${idx + 1} COM DESCRICAO LONGA`,
+  unit: 'UN',
+  qty: 1,
+  unitPrice: 10.0,
+  total: 10.0,
+}));
+const multiInvoice1 = { ...wmsInvoice, id: 'nf_multi_1', number: '90001', items: items35, itemsCount: 35, totalValue: 350.0, subtotalValue: 350.0, discountValue: 0 };
+const multiInvoice2 = { ...wmsInvoice, id: 'nf_multi_2', number: '90002', storeName: 'ATACADAO S.A.', items: [], itemsCount: 0, totalValue: 120.5, subtotalValue: 120.5, discountValue: 0 };
+const danfeMulti = generateDanfePdfBase64([multiInvoice1, multiInvoice2], 'danfe_lote');
+assert.ok(danfeMulti.pageCount >= 3, `Esperado >= 3 páginas (obteve ${danfeMulti.pageCount})`);
+assert.equal(danfeMulti.totalRows, 2);
+const multiPdfText = decodeBase64ToLatin1(danfeMulti.base64);
+assertValidPdfXref(multiPdfText);
+assert.ok(multiPdfText.includes('FOLHA 1 / 2'));
+assert.ok(multiPdfText.includes('FOLHA 2 / 2'));
+assert.ok(multiPdfText.includes('ATACADAO S.A.'));
 
 console.log('ALL VERIFICATION CHECKS PASSED:', {
   apkProducts: meta.totalApkProducts,

@@ -12,9 +12,10 @@ import {
   Alert,
   Platform,
   Image,
+  KeyboardAvoidingView,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
@@ -54,6 +55,8 @@ function formatMoneyEdit(val) {
 
 export default function InventoryScreen({ navigation, route }) {
   const { state } = useAppDatabase();
+  const insets = useSafeAreaInsets();
+  const modalBottomPad = Math.max(20, insets.bottom + 12);
   const userLoc = state.settings?.userLocation || null;
 
   const [query, setQuery] = useState('');
@@ -106,6 +109,25 @@ export default function InventoryScreen({ navigation, route }) {
   const [selectedStoreModal, setSelectedStoreModal] = useState(null);
   const [resumeModalAfterAddress, setResumeModalAfterAddress] = useState(null);
   const addressFetchTokenRef = useRef(0);
+
+  // Banner de confirmação no scanner contínuo ("Cadastrar Outro")
+  const [lastSavedBanner, setLastSavedBanner] = useState('');
+  const lastSavedTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (lastSavedTimerRef.current) clearTimeout(lastSavedTimerRef.current);
+    };
+  }, []);
+
+  const showSavedBanner = (msg) => {
+    if (lastSavedTimerRef.current) clearTimeout(lastSavedTimerRef.current);
+    setLastSavedBanner(msg);
+    lastSavedTimerRef.current = setTimeout(() => {
+      setLastSavedBanner('');
+      lastSavedTimerRef.current = null;
+    }, 3200);
+  };
 
   const allInventory = Array.isArray(state.inventory) ? state.inventory : [];
   const summary = useMemo(
@@ -398,10 +420,11 @@ export default function InventoryScreen({ navigation, route }) {
       }
 
       const barcodeSaved = saved.record.barcode;
-      setScannerVisible(false);
-      resetScannerState();
 
       if (goToDetails && barcodeSaved) {
+        setScannerVisible(false);
+        resetScannerState();
+        setLastSavedBanner('');
         const prodMatch = databaseService.findProductByBarcode(barcodeSaved);
         if (prodMatch?.product) {
           navigation.navigate('ProductDetail', {
@@ -414,7 +437,25 @@ export default function InventoryScreen({ navigation, route }) {
 
       Alert.alert(
         saved.updated ? 'Estoque Atualizado' : 'Salvo no Estoque',
-        `"${saved.record.name}" salvo com ${saved.record.stockQty} un. e ${formatCurrencyBRL(saved.record.price)}.`
+        `"${saved.record.name}" salvo (${saved.record.stockQty} un. • ${formatCurrencyBRL(saved.record.price)}).\n\nDeseja cadastrar outro produto agora?`,
+        [
+          {
+            text: 'Ver Estoque',
+            style: 'cancel',
+            onPress: () => {
+              setScannerVisible(false);
+              resetScannerState();
+              setLastSavedBanner('');
+            },
+          },
+          {
+            text: 'Cadastrar Outro',
+            onPress: () => {
+              resetScannerState();
+              showSavedBanner(`"${saved.record.name}" salvo! Aponte para o próximo.`);
+            },
+          },
+        ]
       );
     };
 
@@ -580,7 +621,33 @@ export default function InventoryScreen({ navigation, route }) {
         );
         return;
       }
-      setFormVisible(false);
+      if (editingId) {
+        setFormVisible(false);
+        return;
+      }
+
+      Alert.alert(
+        'Produto Salvo no Estoque',
+        `"${res.record.name}" salvo (${res.record.stockQty} un. • ${formatCurrencyBRL(res.record.price)}).\n\nDeseja cadastrar outro produto?`,
+        [
+          {
+            text: 'Ver Estoque',
+            style: 'cancel',
+            onPress: () => setFormVisible(false),
+          },
+          {
+            text: 'Escanear Próximo',
+            onPress: () => {
+              setFormVisible(false);
+              openScanner();
+            },
+          },
+          {
+            text: 'Cadastrar Outro',
+            onPress: () => openManualForm(null),
+          },
+        ]
+      );
     };
 
     const runChecksAndSave = () => {
@@ -1253,7 +1320,7 @@ export default function InventoryScreen({ navigation, route }) {
           )}
 
           {/* Top Bar do Escâner */}
-          <View style={styles.camTopBar}>
+          <View style={[styles.camTopBar, { top: Math.max(14, insets.top + 8) }]}>
             <TouchableOpacity
               style={styles.camManualPill}
               onPress={() => setManualCodeVisible(true)}
@@ -1271,6 +1338,7 @@ export default function InventoryScreen({ navigation, route }) {
                 onPress={() => {
                   setScannerVisible(false);
                   resetScannerState();
+                  setLastSavedBanner('');
                 }}
               >
                 <Ionicons name="close" size={22} color={colors.white} />
@@ -1278,15 +1346,26 @@ export default function InventoryScreen({ navigation, route }) {
             </View>
           </View>
 
-          {/* Mira */}
-          <View style={styles.camOverlay} pointerEvents="none">
-            <View style={styles.focusFrame}>
-              <View style={styles.laserRed} />
+          {!scanResult && Boolean(lastSavedBanner) && (
+            <View style={[styles.savedToastPill, { top: Math.max(66, insets.top + 58) }]} pointerEvents="none">
+              <Ionicons name="checkmark-circle" size={16} color="#DCFCE7" />
+              <Text style={styles.savedToastText} numberOfLines={2}>
+                {lastSavedBanner}
+              </Text>
             </View>
-            <Text style={styles.camHintText}>
-              Aponte para o código de barras EAN / UPC do produto
-            </Text>
-          </View>
+          )}
+
+          {/* Mira (oculta quando resultado ou loading está aberto) */}
+          {!scanResult && !scanLoading && (
+            <View style={styles.camOverlay} pointerEvents="none">
+              <View style={styles.focusFrame}>
+                <View style={styles.laserRed} />
+              </View>
+              <Text style={styles.camHintText}>
+                Aponte para o código de barras EAN / UPC do produto
+              </Text>
+            </View>
+          )}
 
           {scanLoading && (
             <View style={styles.camLoading}>
@@ -1297,10 +1376,14 @@ export default function InventoryScreen({ navigation, route }) {
             </View>
           )}
 
-          {/* Bottom Sheet de Resultado Encontrado */}
+          {/* Bottom Sheet de Resultado Encontrado (cabeçalho e rodapé fixos + formulário rolável) */}
           {scanResult && (
-            <View style={styles.resultSheet}>
-              <ScrollView showsVerticalScrollIndicator={false}>
+            <KeyboardAvoidingView
+              behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+              style={styles.resultSheetKeyboardWrap}
+              pointerEvents="box-none"
+            >
+              <View style={[styles.resultSheet, { paddingBottom: Math.max(14, insets.bottom + 10) }]}>
                 <View style={styles.resultTopRow}>
                   {scanResult.imageUrl ? (
                     <Image
@@ -1309,134 +1392,141 @@ export default function InventoryScreen({ navigation, route }) {
                       resizeMode="contain"
                     />
                   ) : (
-                    <ProductIcon topCategoryId={75} size={64} />
+                    <ProductIcon topCategoryId={75} size={48} />
                   )}
                   <View style={{ flex: 1 }}>
                     <View style={styles.sourcePill}>
-                      <Text style={styles.sourcePillText}>{scanResult.sourceLabel}</Text>
+                      <Text style={styles.sourcePillText} numberOfLines={1}>{scanResult.sourceLabel}</Text>
                     </View>
                     <Text style={styles.resultName} numberOfLines={2}>
                       {scanResult.name}
                     </Text>
-                    <Text style={styles.resultSub}>
+                    <Text style={styles.resultSub} numberOfLines={1}>
                       {scanResult.brand || 'Marca não informada'}
                       {scanResult.quantity ? ` • ${scanResult.quantity}` : ''} • EAN {scanResult.barcode}
                     </Text>
                   </View>
-                  <TouchableOpacity onPress={resetScannerState}>
+                  <TouchableOpacity onPress={resetScannerState} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
                     <Ionicons name="close-circle" size={26} color={colors.textTertiary} />
                   </TouchableOpacity>
                 </View>
 
-                {/* Destaque Menor Preço SEFAZ-BA */}
-                {scanResult.lowestSefazPrice ? (
-                  <View style={styles.sefazHighlightCard}>
-                    <View style={styles.sefazHighlightHead}>
-                      <Ionicons name="shield-checkmark" size={16} color="#047857" />
-                      <Text style={styles.sefazHighlightTitle}>
-                        Menor preço SEFAZ-BA: {formatCurrencyBRL(scanResult.lowestSefazPrice)} no {scanResult.bestSefazStore}
+                <ScrollView
+                  showsVerticalScrollIndicator={true}
+                  keyboardShouldPersistTaps="handled"
+                  style={styles.resultSheetScroll}
+                  contentContainerStyle={{ paddingBottom: 8 }}
+                >
+                  {/* Destaque Menor Preço SEFAZ-BA */}
+                  {scanResult.lowestSefazPrice ? (
+                    <View style={styles.sefazHighlightCard}>
+                      <View style={styles.sefazHighlightHead}>
+                        <Ionicons name="shield-checkmark" size={15} color="#047857" />
+                        <Text style={styles.sefazHighlightTitle} numberOfLines={2}>
+                          Menor preço SEFAZ-BA: {formatCurrencyBRL(scanResult.lowestSefazPrice)} no {scanResult.bestSefazStore}
+                        </Text>
+                      </View>
+                      {scanResult.sefazSummary?.maxSavings > 0 ? (
+                        <Text style={styles.sefazSavingsText}>
+                          Economize até {formatCurrencyBRL(scanResult.sefazSummary.maxSavings)} (-
+                          {scanResult.sefazSummary.maxSavingsPct}%) comparando {scanResult.sefazOffers.length} notas fiscais!
+                        </Text>
+                      ) : null}
+                      {scanResult.sefazOffers.slice(0, 3).map((off, idx) => (
+                        <TouchableOpacity
+                          key={`${off.branchName}_${idx}`}
+                          style={styles.sefazMiniRow}
+                          activeOpacity={0.8}
+                          onPress={() => handleOpenOfferAddress(off, scanResult, 'scanner')}
+                        >
+                          <View style={{ flex: 1, marginRight: 8 }}>
+                            <Text style={styles.sefazMiniStore} numberOfLines={1}>
+                              {idx === 0 ? '★ ' : '• '}
+                              {off.branchName}
+                            </Text>
+                            {off.storeInfo?.address ? (
+                              <Text style={styles.sefazMiniAddr} numberOfLines={1}>
+                                📍 {off.storeInfo.address}
+                              </Text>
+                            ) : null}
+                          </View>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                            <Text style={[styles.sefazMiniPrice, idx === 0 && { color: '#047857', fontWeight: '900' }]}>
+                              {formatCurrencyBRL(off.price)}
+                            </Text>
+                            <Ionicons name="location-outline" size={13} color="#047857" />
+                          </View>
+                        </TouchableOpacity>
+                      ))}
+                    </View>
+                  ) : null}
+
+                  {/* Aviso quando descrição da fonte pode estar truncada/abreviada */}
+                  {scanResult.needsNameReview ? (
+                    <View style={styles.reviewBanner}>
+                      <Ionicons name="warning-outline" size={16} color="#B45309" />
+                      <Text style={styles.reviewBannerText}>
+                        Descrição da NFC-e pode estar abreviada — revise o nome abaixo antes de salvar.
                       </Text>
                     </View>
-                    {scanResult.sefazSummary?.maxSavings > 0 ? (
-                      <Text style={styles.sefazSavingsText}>
-                        Economize até {formatCurrencyBRL(scanResult.sefazSummary.maxSavings)} (-
-                        {scanResult.sefazSummary.maxSavingsPct}%) comparando {scanResult.sefazOffers.length} notas fiscais!
-                      </Text>
-                    ) : null}
-                    {scanResult.sefazOffers.slice(0, 3).map((off, idx) => (
-                      <TouchableOpacity
-                        key={`${off.branchName}_${idx}`}
-                        style={styles.sefazMiniRow}
-                        activeOpacity={0.8}
-                        onPress={() => handleOpenOfferAddress(off, scanResult, 'scanner')}
-                      >
-                        <View style={{ flex: 1, marginRight: 8 }}>
-                          <Text style={styles.sefazMiniStore} numberOfLines={1}>
-                            {idx === 0 ? '★ ' : '• '}
-                            {off.branchName}
-                          </Text>
-                          {off.storeInfo?.address ? (
-                            <Text style={styles.sefazMiniAddr} numberOfLines={1}>
-                              📍 {off.storeInfo.address}
-                            </Text>
-                          ) : null}
-                        </View>
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                          <Text style={[styles.sefazMiniPrice, idx === 0 && { color: '#047857', fontWeight: '900' }]}>
-                            {formatCurrencyBRL(off.price)}
-                          </Text>
-                          <Ionicons name="location-outline" size={13} color="#047857" />
-                        </View>
-                      </TouchableOpacity>
-                    ))}
-                  </View>
-                ) : null}
+                  ) : null}
 
-                {/* Aviso quando descrição da fonte pode estar truncada/abreviada */}
-                {scanResult.needsNameReview ? (
-                  <View style={styles.reviewBanner}>
-                    <Ionicons name="warning-outline" size={16} color="#B45309" />
-                    <Text style={styles.reviewBannerText}>
-                      Descrição da NFC-e pode estar abreviada — revise o nome abaixo antes de salvar.
-                    </Text>
-                  </View>
-                ) : null}
-
-                <View style={{ marginBottom: 8 }}>
-                  <Text style={styles.fieldLabel}>Nome do Produto (editável):</Text>
-                  <TextInput
-                    style={styles.sheetInput}
-                    placeholder="Nome completo do produto"
-                    value={scanNameInput}
-                    onChangeText={setScanNameInput}
-                  />
-                </View>
-
-                <View style={[styles.inputPairRow, { marginBottom: 8 }]}>
-                  <View style={{ flex: 2 }}>
-                    <Text style={styles.fieldLabel}>Marca:</Text>
+                  <View style={{ marginBottom: 8 }}>
+                    <Text style={styles.fieldLabel}>Nome do Produto (editável):</Text>
                     <TextInput
-                      style={styles.sheetInput}
-                      placeholder="Ex: Maratá, Natasha..."
-                      value={scanBrandInput}
-                      onChangeText={setScanBrandInput}
+                      style={styles.sheetTextInput}
+                      placeholder="Nome completo do produto"
+                      value={scanNameInput}
+                      onChangeText={setScanNameInput}
                     />
                   </View>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.fieldLabel}>Volume / Peso:</Text>
-                    <TextInput
-                      style={styles.sheetInput}
-                      placeholder="Ex: 900ML"
-                      value={scanQtyInput}
-                      onChangeText={setScanQtyInput}
-                    />
-                  </View>
-                </View>
 
-                <View style={styles.inputPairRow}>
-                  <View style={{ flex: 2 }}>
-                    <Text style={styles.fieldLabel}>Preço Unitário (R$):</Text>
-                    <TextInput
-                      style={styles.sheetInput}
-                      placeholder="Ex: 8,99"
-                      keyboardType="decimal-pad"
-                      value={scanPriceInput}
-                      onChangeText={setScanPriceInput}
-                    />
+                  <View style={[styles.inputPairRow, { marginBottom: 8 }]}>
+                    <View style={{ flex: 2 }}>
+                      <Text style={styles.fieldLabel}>Marca:</Text>
+                      <TextInput
+                        style={styles.sheetTextInput}
+                        placeholder="Ex: Maratá, Natasha..."
+                        value={scanBrandInput}
+                        onChangeText={setScanBrandInput}
+                      />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.fieldLabel}>Volume / Peso:</Text>
+                      <TextInput
+                        style={styles.sheetTextInput}
+                        placeholder="Ex: 900ML"
+                        value={scanQtyInput}
+                        onChangeText={setScanQtyInput}
+                      />
+                    </View>
                   </View>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.fieldLabel}>Qtd Estoque:</Text>
-                    <TextInput
-                      style={styles.sheetInput}
-                      placeholder="1"
-                      keyboardType="number-pad"
-                      value={scanStockInput}
-                      onChangeText={setScanStockInput}
-                    />
-                  </View>
-                </View>
 
-                <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+                  <View style={styles.inputPairRow}>
+                    <View style={{ flex: 2 }}>
+                      <Text style={styles.fieldLabel}>Preço Unitário (R$):</Text>
+                      <TextInput
+                        style={styles.sheetInput}
+                        placeholder="Ex: 8,99"
+                        keyboardType="decimal-pad"
+                        value={scanPriceInput}
+                        onChangeText={setScanPriceInput}
+                      />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.fieldLabel}>Qtd Estoque:</Text>
+                      <TextInput
+                        style={styles.sheetInput}
+                        placeholder="1"
+                        keyboardType="number-pad"
+                        value={scanStockInput}
+                        onChangeText={setScanStockInput}
+                      />
+                    </View>
+                  </View>
+                </ScrollView>
+
+                <View style={styles.pinnedSheetFooter}>
                   <TouchableOpacity
                     style={[styles.sheetPrimaryBtn, { flex: 2 }]}
                     onPress={() => handleSaveScanResult(false)}
@@ -1452,8 +1542,8 @@ export default function InventoryScreen({ navigation, route }) {
                     <Text style={styles.sheetSecondaryText}>Comparar</Text>
                   </TouchableOpacity>
                 </View>
-              </ScrollView>
-            </View>
+              </View>
+            </KeyboardAvoidingView>
           )}
         </View>
       </Modal>
@@ -1495,18 +1585,26 @@ export default function InventoryScreen({ navigation, route }) {
 
       {/* MODAL 3: CADASTRO MANUAL / EDIÇÃO DE ITEM DO ESTOQUE */}
       <Modal visible={formVisible} transparent animationType="slide" onRequestClose={() => setFormVisible(false)}>
-        <View style={styles.modalOverlay}>
-          <View style={[styles.modalCard, { maxHeight: '90%' }]}>
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>
-                {editingId ? 'Editar Produto do Estoque' : 'Novo Produto no Estoque'}
-              </Text>
-              <TouchableOpacity onPress={() => setFormVisible(false)}>
-                <Ionicons name="close" size={24} color={colors.textSecondary} />
-              </TouchableOpacity>
-            </View>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          style={{ flex: 1 }}
+        >
+          <View style={styles.modalOverlay}>
+            <View style={[styles.modalCard, { maxHeight: '90%', paddingBottom: modalBottomPad }]}>
+              <View style={styles.modalHeader}>
+                <Text style={styles.modalTitle}>
+                  {editingId ? 'Editar Produto do Estoque' : 'Novo Produto no Estoque'}
+                </Text>
+                <TouchableOpacity onPress={() => setFormVisible(false)}>
+                  <Ionicons name="close" size={24} color={colors.textSecondary} />
+                </TouchableOpacity>
+              </View>
 
-            <ScrollView showsVerticalScrollIndicator={false}>
+              <ScrollView
+                showsVerticalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={{ paddingBottom: 8 }}
+              >
               <Text style={styles.fieldLabel}>Código EAN / UPC:</Text>
               <View style={{ flexDirection: 'row', gap: 8, marginBottom: 10 }}>
                 <TextInput
@@ -1628,14 +1726,15 @@ export default function InventoryScreen({ navigation, route }) {
                 <Text style={styles.saveBtnText}>Salvar Produto</Text>
               </TouchableOpacity>
             </View>
+            </View>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
 
       {/* MODAL 4: COMPARADOR SEFAZ-BA MENOR PREÇO POR ESTABELECIMENTO */}
       <Modal visible={compareVisible} transparent animationType="slide" onRequestClose={() => setCompareVisible(false)}>
         <View style={styles.modalOverlay}>
-          <View style={[styles.modalCard, { maxHeight: '88%' }]}>
+          <View style={[styles.modalCard, { maxHeight: '88%', paddingBottom: modalBottomPad }]}>
             <View style={styles.modalHeader}>
               <View style={{ flex: 1 }}>
                 <Text style={styles.modalTitle} numberOfLines={2}>
@@ -2112,56 +2211,101 @@ const styles = StyleSheet.create({
     zIndex: 20,
   },
   camLoadingText: { color: colors.white, fontSize: 14, fontWeight: '700', textAlign: 'center' },
-  resultSheet: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
-    maxHeight: '78%',
-    backgroundColor: colors.white,
-    borderTopLeftRadius: 26,
-    borderTopRightRadius: 26,
-    padding: 20,
+  resultSheetKeyboardWrap: {
+    ...StyleSheet.absoluteFillObject,
+    justifyContent: 'flex-end',
     zIndex: 30,
   },
-  resultTopRow: { flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 12 },
-  resultImg: { width: 64, height: 64, borderRadius: 12, backgroundColor: '#F8FAFC' },
+  resultSheet: {
+    maxHeight: '86%',
+    backgroundColor: colors.white,
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    paddingHorizontal: 16,
+    paddingTop: 14,
+  },
+  resultSheetScroll: {
+    flexShrink: 1,
+  },
+  pinnedSheetFooter: {
+    flexDirection: 'row',
+    gap: 8,
+    paddingTop: 10,
+    marginTop: 6,
+    borderTopWidth: 1,
+    borderTopColor: colors.divider,
+    backgroundColor: colors.white,
+  },
+  savedToastPill: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    zIndex: 15,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: 'rgba(21, 128, 61, 0.94)',
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: radius.md,
+  },
+  savedToastText: {
+    flex: 1,
+    color: colors.white,
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  resultTopRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 10 },
+  resultImg: { width: 48, height: 48, borderRadius: 10, backgroundColor: '#F8FAFC' },
   sourcePill: {
     alignSelf: 'flex-start',
     backgroundColor: '#D1FAE5',
     paddingHorizontal: 8,
-    paddingVertical: 3,
+    paddingVertical: 2,
     borderRadius: radius.full,
-    marginBottom: 4,
+    marginBottom: 3,
   },
   sourcePillText: { fontSize: 10, fontWeight: '900', color: '#047857' },
-  resultName: { fontSize: 16, fontWeight: '900', color: colors.textPrimary },
-  resultSub: { fontSize: 11, color: colors.textSecondary, marginTop: 2 },
+  resultName: { fontSize: 15, fontWeight: '900', color: colors.textPrimary },
+  resultSub: { fontSize: 11, color: colors.textSecondary, marginTop: 1 },
   sefazHighlightCard: {
     backgroundColor: '#ECFDF5',
     borderWidth: 1,
     borderColor: '#6EE7B7',
     borderRadius: radius.md,
-    padding: 10,
-    marginBottom: 12,
+    padding: 8,
+    marginBottom: 8,
   },
   sefazHighlightHead: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   sefazHighlightTitle: { flex: 1, fontSize: 12, fontWeight: '900', color: '#065F46' },
-  sefazSavingsText: { fontSize: 11, fontWeight: '700', color: '#047857', marginTop: 4 },
+  sefazSavingsText: { fontSize: 11, fontWeight: '700', color: '#047857', marginTop: 3 },
   sefazMiniRow: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 4 },
   sefazMiniStore: { flex: 1, fontSize: 11, color: colors.textPrimary, fontWeight: '600' },
   sefazMiniPrice: { fontSize: 12, color: colors.textPrimary, fontWeight: '800', marginLeft: 8 },
   inputPairRow: { flexDirection: 'row', gap: 10 },
+  sheetTextInput: {
+    borderWidth: 1,
+    borderColor: colors.cardBorder,
+    borderRadius: radius.md,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.textPrimary,
+    textAlign: 'left',
+    backgroundColor: colors.white,
+  },
   sheetInput: {
     borderWidth: 1,
     borderColor: colors.cardBorder,
     borderRadius: radius.md,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    fontSize: 18,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    fontSize: 16,
     fontWeight: '900',
     color: colors.textPrimary,
     textAlign: 'center',
+    backgroundColor: colors.white,
   },
   sheetPrimaryBtn: {
     flexDirection: 'row',
