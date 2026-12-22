@@ -13,10 +13,12 @@ import {
   Platform,
   Linking,
   KeyboardAvoidingView,
+  Image,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CameraView, useCameraPermissions } from 'expo-camera';
+import * as ImagePicker from 'expo-image-picker';
 import { WebView } from 'react-native-webview';
 import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
@@ -36,6 +38,11 @@ import {
   exportInvoicesToHtmlFile,
   exportInvoicesToDanfePdfFile,
 } from '../services/excelExportService';
+import {
+  recognizeInvoiceImageUri,
+  mergeOcrItems,
+  parseInvoiceOcrResult,
+} from '../services/invoiceOcrService';
 import { inferStoreGroupId } from '../services/locationService';
 import { useAppDatabase } from '../hooks/useAppDatabase';
 import StoreBadge from '../components/StoreBadge';
@@ -214,6 +221,9 @@ function statusBadgeMeta(status) {
   if (status === 'sefaz_ok') {
     return { label: 'SEFAZ Completa', bg: '#DCFCE7', fg: '#15803D' };
   }
+  if (status === 'ocr_photo') {
+    return { label: 'Foto (OCR)', bg: '#EDE9FE', fg: '#6D28D9' };
+  }
   if (status === 'sefaz_captcha') {
     return { label: 'Confirmar na SEFAZ', bg: '#FEF3C7', fg: '#B45309' };
   }
@@ -342,6 +352,19 @@ export default function InvoicesScreen() {
   const [sefazModalKey, setSefazModalKey] = useState('');
   const [sefazModalLoading, setSefazModalLoading] = useState(false);
 
+  // Importação por Foto da Nota (OCR offline Google ML Kit)
+  const ocrCameraRef = useRef(null);
+  const [ocrModalVisible, setOcrModalVisible] = useState(false);
+  const [ocrStep, setOcrStep] = useState('choose'); // 'choose' | 'camera' | 'review'
+  const [ocrProcessing, setOcrProcessing] = useState(false);
+  const [ocrPhotoUri, setOcrPhotoUri] = useState('');
+  const [ocrPhotosCount, setOcrPhotosCount] = useState(0);
+  const [ocrDraftData, setOcrDraftData] = useState(null);
+  const [ocrRawTextVisible, setOcrRawTextVisible] = useState(false);
+  const [ocrTorch, setOcrTorch] = useState(false);
+  const [ocrTargetMode, setOcrTargetMode] = useState('new'); // 'new' | 'merge_draft'
+  const [ocrWebText, setOcrWebText] = useState('');
+
   useEffect(() => {
     return () => {
       if (qrBufferTimerRef.current) clearTimeout(qrBufferTimerRef.current);
@@ -447,6 +470,204 @@ export default function InvoicesScreen() {
     }
   };
 
+  const openPhotoOcrModal = (targetMode = 'new') => {
+    setOcrTargetMode(targetMode);
+    setOcrStep('choose');
+    setOcrProcessing(false);
+    setOcrPhotoUri('');
+    setOcrPhotosCount(0);
+    setOcrDraftData(null);
+    setOcrRawTextVisible(false);
+    setOcrTorch(false);
+    setOcrWebText('');
+    setOcrModalVisible(true);
+  };
+
+  const openOcrCamera = async () => {
+    if (Platform.OS === 'web') {
+      Alert.alert('OCR nativo', 'A captura de foto com OCR offline funciona no app Android/iOS.');
+      return;
+    }
+    if (!permission?.granted) {
+      const req = await requestPermission().catch(() => null);
+      if (!req?.granted) {
+        Alert.alert('Permissão necessária', 'Autorize o acesso à câmera para fotografar a nota fiscal.');
+        return;
+      }
+    }
+    setOcrStep('camera');
+  };
+
+  const runOcrOnUri = async (uri, appendMode = false) => {
+    if (!uri) return;
+    setOcrPhotoUri(uri);
+    setOcrProcessing(true);
+    setOcrStep('review');
+    try {
+      const res = await recognizeInvoiceImageUri(uri);
+      if (!res.ok) {
+        if (!appendMode && !ocrDraftData) {
+          setOcrStep('choose');
+        }
+        Alert.alert('OCR da Foto', res.error || 'Não foi possível ler os dados dessa foto.');
+        return;
+      }
+      const p = res.parsed;
+      try {
+        await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      } catch (e) {}
+
+      setOcrDraftData((prev) => {
+        if (appendMode && prev) {
+          const mergedItems = mergeOcrItems(prev.items, p.items);
+          const mergedSum = mergedItems.reduce((acc, it) => acc + (Number(it.total) || 0), 0);
+          return {
+            ...prev,
+            storeName: prev.storeName || p.storeName,
+            cnpj: prev.cnpj || p.cnpj,
+            accessKey: prev.accessKey || p.accessKey,
+            model: prev.model || p.model,
+            number: prev.number || p.number,
+            series: prev.series || p.series,
+            issueDate: prev.issueDate || p.issueDate,
+            issueTime: prev.issueTime || p.issueTime,
+            paymentMethod: prev.paymentMethod || p.paymentMethod,
+            discountValue: prev.discountValue || p.discountValue || 0,
+            totalValue: prev.totalValue > 0 ? prev.totalValue : p.totalValue > 0 ? p.totalValue : Number(mergedSum.toFixed(2)),
+            items: mergedItems,
+            itemsCount: mergedItems.length,
+            rawText: `${prev.rawText || ''}\n--- FOTO ${ocrPhotosCount + 1} ---\n${p.rawText || ''}`.trim(),
+          };
+        }
+        return {
+          ...p,
+          items: Array.isArray(p.items) ? p.items : [],
+          itemsCount: Array.isArray(p.items) ? p.items.length : 0,
+        };
+      });
+      setOcrPhotosCount((c) => (appendMode ? c + 1 : 1));
+    } catch (e) {
+      if (!appendMode && !ocrDraftData) setOcrStep('choose');
+      Alert.alert('Erro no OCR', e?.message || 'Não foi possível processar a imagem.');
+    } finally {
+      setOcrProcessing(false);
+    }
+  };
+
+  const handlePickOcrGallery = async (appendMode = false) => {
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm?.granted) {
+        Alert.alert('Permissão necessária', 'Autorize o acesso à galeria para escolher a foto da nota.');
+        return;
+      }
+      const picked = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        quality: 0.9,
+      });
+      if (!picked.canceled && picked.assets?.[0]?.uri) {
+        await runOcrOnUri(picked.assets[0].uri, appendMode);
+      }
+    } catch (e) {
+      Alert.alert('Galeria', e?.message || 'Não foi possível abrir a galeria.');
+    }
+  };
+
+  const handleCaptureOcrPhoto = async () => {
+    if (!ocrCameraRef.current || ocrProcessing) return;
+    setOcrProcessing(true);
+    try {
+      const photo = await ocrCameraRef.current.takePictureAsync({
+        quality: 0.85,
+        skipProcessing: false,
+      });
+      if (photo?.uri) {
+        await runOcrOnUri(photo.uri, ocrPhotosCount > 0 && Boolean(ocrDraftData));
+      } else {
+        setOcrProcessing(false);
+      }
+    } catch (e) {
+      setOcrProcessing(false);
+      Alert.alert('Câmera', e?.message || 'Não foi possível capturar a foto.');
+    }
+  };
+
+  const handleApplyOcrToDraft = async () => {
+    if (!ocrDraftData) return;
+    const ocr = ocrDraftData;
+    const ocrItems = Array.isArray(ocr.items) ? ocr.items : [];
+    const itemsSum = ocrItems.reduce((acc, it) => acc + (Number(it.total) || 0), 0);
+    const ocrTotal = Number(ocr.totalValue) > 0 ? Number(ocr.totalValue) : Number(itemsSum.toFixed(2));
+
+    setOcrModalVisible(false);
+
+    if (ocrTargetMode === 'merge_draft') {
+      setDraft((prev) => {
+        const mergedItems = mergeOcrItems(prev.items || [], ocrItems);
+        const prevTot = parseMoneyInput(prev.totalStr);
+        const nextTotal = prevTot > 0 ? prevTot : ocrTotal > 0 ? ocrTotal : mergedItems.reduce((a, it) => a + (Number(it.total) || 0), 0);
+        const prevDisc = parseMoneyInput(prev.discountStr);
+        const nextDisc = prevDisc > 0 ? prevDisc : Number(ocr.discountValue) || 0;
+        const resolvedStore =
+          prev.storeName && !/^CNPJ\s+/i.test(prev.storeName)
+            ? prev.storeName
+            : ocr.storeName || prev.storeName;
+        return {
+          ...prev,
+          storeName: resolvedStore,
+          groupId: prev.groupId && prev.groupId !== 'outras' ? prev.groupId : inferStoreGroupId(resolvedStore),
+          cnpj: prev.cnpj || ocr.cnpj || '',
+          accessKey: prev.accessKey || ocr.accessKey || '',
+          model: prev.model || ocr.model || 'NF-e',
+          number: prev.number || ocr.number || '',
+          series: prev.series || ocr.series || '1',
+          issueDate: prev.issueDate || ocr.issueDate || '',
+          issueTime: prev.issueTime || ocr.issueTime || '',
+          paymentMethod: prev.paymentMethod || ocr.paymentMethod || 'Pix',
+          discountStr: nextDisc > 0 ? nextDisc.toFixed(2).replace('.', ',') : prev.discountStr,
+          totalStr: nextTotal > 0 ? nextTotal.toFixed(2).replace('.', ',') : prev.totalStr,
+          items: mergedItems,
+          itemsCountStr: String(mergedItems.length),
+          sourceStatus: 'ocr_photo',
+          notes: prev.notes || `Itens importados via foto (OCR) em ${ocrPhotosCount} imagem(ns).`,
+        };
+      });
+    } else {
+      const store = ocr.storeName || (ocr.cnpj ? `CNPJ ${ocr.cnpj}` : 'Nota via Foto');
+      const nextDraft = draftFromInvoice({
+        accessKey: ocr.accessKey || '',
+        model: ocr.model || 'NF-e',
+        number: ocr.number || '',
+        series: ocr.series || '1',
+        storeName: store,
+        cnpj: ocr.cnpj || '',
+        groupId: inferStoreGroupId(store),
+        city: userLoc?.city || 'Salvador',
+        state: ocr.state || userLoc?.state || 'BA',
+        issueDate: ocr.issueDate || '',
+        issueTime: ocr.issueTime || '',
+        totalValue: ocrTotal,
+        discountValue: Number(ocr.discountValue) || 0,
+        paymentMethod: ocr.paymentMethod || 'Pix',
+        category: inferStoreGroupId(store) !== 'outras' ? 'Atacarejo' : 'Supermercado',
+        items: ocrItems,
+        itemsCount: ocrItems.length,
+        sourceStatus: 'ocr_photo',
+        notes: `Importado via foto (OCR) em ${ocrPhotosCount} imagem(ns). Confira nomes e valores.`,
+      });
+      setDraft(nextDraft);
+    }
+
+    setFormVisible(true);
+    try {
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    } catch (e) {}
+    Alert.alert(
+      'Foto aplicada na nota',
+      `${ocrItems.length} item(ns) • Total: ${formatCurrencyBRL(ocrTotal)}\n\nRevise rapidamente antes de salvar.`
+    );
+  };
+
   const handleSefazModalMessage = async (ev) => {
     const raw = ev?.nativeEvent?.data;
     if (!raw) return;
@@ -454,6 +675,53 @@ export default function InvoicesScreen() {
       const msg = JSON.parse(raw);
       if (msg?.type !== 'sefaz_modal_dom') return;
       const parsedDom = parseSefazNfceHtml(msg.html);
+      if (parsedDom.ok && parsedDom.maskedItems) {
+        setSefazModalVisible(false);
+        setDraft((prev) => {
+          const base = {
+            ...prev,
+            totalValue: parseMoneyInput(prev.totalStr),
+            discountValue: parseMoneyInput(prev.discountStr),
+            itemsCount: parseInt(prev.itemsCountStr, 10) || (prev.items?.length || 0),
+          };
+          const merged = {
+            ...base,
+            storeName: parsedDom.storeName || base.storeName,
+            cnpj: parsedDom.cnpj ? formatCnpj(parsedDom.cnpj) : base.cnpj,
+            issueDate: parsedDom.issueDate || base.issueDate,
+            issueTime: parsedDom.issueTime || base.issueTime,
+            totalValue: parsedDom.totalValue ?? base.totalValue,
+            itemsCount: parsedDom.itemsCount || base.itemsCount,
+            sourceStatus: 'cnpj_only',
+            notes: 'NF-e 55 sem certificado: SEFAZ ocultou nomes dos produtos (A..., B...). Use Foto (OCR) para importar.',
+          };
+          return {
+            ...draftFromInvoice(merged),
+            id: prev.id,
+            accessKey: prev.accessKey,
+            qrUrl: prev.qrUrl,
+            number: prev.number,
+            series: prev.series,
+            model: prev.model,
+            city: prev.city,
+            state: prev.state,
+            category: prev.category,
+          };
+        });
+        setFormVisible(true);
+        Alert.alert(
+          'Nomes ocultados pela SEFAZ (NF-e 55)',
+          `A SEFAZ retornou o total (${formatCurrencyBRL(parsedDom.totalValue || 0)}) e ${parsedDom.itemsCount || 0} linha(s), mas ocultou os nomes dos produtos (A..., B...) porque NF-e Modelo 55 sem certificado só exibe resumo.\n\nDeseja tirar uma foto do DANFE para importar os itens completos?`,
+          [
+            { text: 'Agora Não', style: 'cancel' },
+            {
+              text: 'Ler por Foto (OCR)',
+              onPress: () => openPhotoOcrModal('merge_draft'),
+            },
+          ]
+        );
+        return;
+      }
       if (parsedDom.ok && (parsedDom.items?.length > 0 || parsedDom.totalValue > 0)) {
         setSefazModalVisible(false);
         setDraft((prev) => {
@@ -1125,6 +1393,17 @@ export default function InvoicesScreen() {
             )}
 
             <TouchableOpacity
+              style={[styles.primaryBtn, { marginTop: 10, backgroundColor: '#6D28D9', flexDirection: 'row', justifyContent: 'center', gap: 7 }]}
+              onPress={() => {
+                setScannerVisible(false);
+                openPhotoOcrModal('new');
+              }}
+            >
+              <Ionicons name="camera-outline" size={18} color={colors.white} />
+              <Text style={styles.primaryBtnText}>Importar por Foto da Nota (OCR)</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
               style={styles.secondaryBtn}
               onPress={() => {
                 setScannerVisible(false);
@@ -1164,7 +1443,9 @@ export default function InvoicesScreen() {
                 <Text style={styles.statusBannerText}>
                   {draft.sourceStatus === 'sefaz_ok'
                     ? 'Dados e itens reais extraídos diretamente do portal SEFAZ.'
-                    : draft.sourceStatus === 'sefaz_captcha'
+                    : draft.sourceStatus === 'ocr_photo'
+                      ? 'Itens lidos pela foto da nota (OCR offline). Confira nomes, quantidades e valor total antes de salvar.'
+                      : draft.sourceStatus === 'sefaz_captcha'
                       ? 'A SEFAZ exigiu CAPTCHA. Toque em "Consultar na SEFAZ e Importar Itens" para confirmar e importar os itens reais.'
                       : draft.sourceStatus === 'sefaz_error'
                         ? `A SEFAZ retornou um erro ao abrir o QR Code.${draft.notes ? ` (${draft.notes})` : ''} Você pode tentar no portal ou preencher manualmente.`
@@ -1176,8 +1457,8 @@ export default function InvoicesScreen() {
                 </Text>
               </View>
 
-              {(Boolean(draft.qrUrl) || Boolean(draft.accessKey)) && (
-                <View style={{ gap: 8, marginBottom: 12 }}>
+              <View style={{ gap: 8, marginBottom: 12 }}>
+                {(Boolean(draft.qrUrl) || Boolean(draft.accessKey)) && (
                   <TouchableOpacity
                     style={[styles.primaryBtn, { flexDirection: 'row', justifyContent: 'center', gap: 7 }]}
                     onPress={() => openInteractiveSefazModal(draft)}
@@ -1185,26 +1466,33 @@ export default function InvoicesScreen() {
                     <Ionicons name="globe-outline" size={18} color={colors.white} />
                     <Text style={styles.primaryBtnText}>Consultar na SEFAZ e Importar Itens</Text>
                   </TouchableOpacity>
-                  {Boolean(draft.qrUrl) && (
-                    <TouchableOpacity
-                      style={[styles.refillBtn, { marginBottom: 0 }]}
-                      disabled={refillingDraft}
-                      onPress={() => handleRefillDraftData(null)}
-                    >
-                      {refillingDraft ? (
-                        <ActivityIndicator size="small" color={colors.primaryDark} />
-                      ) : (
-                        <Ionicons name="refresh-circle" size={18} color={colors.primaryDark} />
-                      )}
-                      <Text style={styles.refillBtnText}>
-                        {refillingDraft
-                          ? 'Tentando importar automaticamente...'
-                          : 'Recarregar Automático via QR Code'}
-                      </Text>
-                    </TouchableOpacity>
-                  )}
-                </View>
-              )}
+                )}
+                <TouchableOpacity
+                  style={[styles.primaryBtn, { backgroundColor: '#6D28D9', flexDirection: 'row', justifyContent: 'center', gap: 7 }]}
+                  onPress={() => openPhotoOcrModal('merge_draft')}
+                >
+                  <Ionicons name="camera-outline" size={18} color={colors.white} />
+                  <Text style={styles.primaryBtnText}>Importar Itens por Foto (OCR)</Text>
+                </TouchableOpacity>
+                {Boolean(draft.qrUrl) && (
+                  <TouchableOpacity
+                    style={[styles.refillBtn, { marginBottom: 0 }]}
+                    disabled={refillingDraft}
+                    onPress={() => handleRefillDraftData(null)}
+                  >
+                    {refillingDraft ? (
+                      <ActivityIndicator size="small" color={colors.primaryDark} />
+                    ) : (
+                      <Ionicons name="refresh-circle" size={18} color={colors.primaryDark} />
+                    )}
+                    <Text style={styles.refillBtnText}>
+                      {refillingDraft
+                        ? 'Tentando importar automaticamente...'
+                        : 'Recarregar Automático via QR Code'}
+                    </Text>
+                  </TouchableOpacity>
+                )}
+              </View>
 
               <Text style={styles.fieldLabel}>Estabelecimento / Mercado *</Text>
               <TextInput
@@ -1742,6 +2030,16 @@ export default function InvoicesScreen() {
               </Text>
             </View>
             <TouchableOpacity
+              style={styles.sefazOcrJumpBtn}
+              onPress={() => {
+                setSefazModalVisible(false);
+                openPhotoOcrModal('merge_draft');
+              }}
+            >
+              <Ionicons name="camera-outline" size={14} color="#6D28D9" />
+              <Text style={styles.sefazOcrJumpText}>Foto (OCR)</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
               style={{ padding: 6 }}
               onPress={() => setSefazModalVisible(false)}
             >
@@ -1806,6 +2104,287 @@ export default function InvoicesScreen() {
               <Text style={styles.sefazModalPrimText}>Capturar Itens desta Tela</Text>
             </TouchableOpacity>
           </View>
+        </SafeAreaView>
+      </Modal>
+
+      {/* Modal 6: Importar Nota por Foto (OCR offline Google ML Kit) */}
+      <Modal
+        visible={ocrModalVisible}
+        animationType="slide"
+        onRequestClose={() => setOcrModalVisible(false)}
+      >
+        <SafeAreaView style={{ flex: 1, backgroundColor: ocrStep === 'camera' ? '#000' : colors.white }} edges={['top', 'bottom']}>
+          {ocrStep === 'camera' && Platform.OS !== 'web' ? (
+            <View style={{ flex: 1, backgroundColor: '#000' }}>
+              <CameraView
+                ref={ocrCameraRef}
+                style={StyleSheet.absoluteFillObject}
+                facing="back"
+                enableTorch={ocrTorch}
+              />
+              <View style={styles.ocrCamTopBar}>
+                <TouchableOpacity
+                  style={styles.ocrCamIconBtn}
+                  onPress={() => setOcrStep(ocrDraftData ? 'review' : 'choose')}
+                >
+                  <Ionicons name="arrow-back" size={22} color={colors.white} />
+                </TouchableOpacity>
+                <Text style={styles.ocrCamTopTitle}>Fotografar Nota Fiscal</Text>
+                <View style={{ flexDirection: 'row', gap: 8 }}>
+                  <TouchableOpacity
+                    style={styles.ocrCamIconBtn}
+                    onPress={() => setOcrTorch((t) => !t)}
+                  >
+                    <Ionicons name={ocrTorch ? 'flash' : 'flash-off'} size={20} color={colors.white} />
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.ocrCamIconBtn}
+                    onPress={() => setOcrModalVisible(false)}
+                  >
+                    <Ionicons name="close" size={22} color={colors.white} />
+                  </TouchableOpacity>
+                </View>
+              </View>
+
+              <View style={styles.ocrCamFrameWrap} pointerEvents="none">
+                <View style={styles.ocrCamFrame} />
+                <Text style={styles.ocrCamHint}>
+                  Enquadre a tabela de produtos da nota com boa nitidez
+                </Text>
+              </View>
+
+              <View style={[styles.ocrCamShutterWrap, { paddingBottom: Math.max(20, insets.bottom + 14) }]}>
+                <TouchableOpacity
+                  style={styles.ocrShutterBtn}
+                  disabled={ocrProcessing}
+                  onPress={handleCaptureOcrPhoto}
+                >
+                  {ocrProcessing ? (
+                    <ActivityIndicator color={colors.primaryDark} size="small" />
+                  ) : (
+                    <View style={styles.ocrShutterInner} />
+                  )}
+                </TouchableOpacity>
+              </View>
+            </View>
+          ) : (
+            <View style={{ flex: 1, backgroundColor: colors.white }}>
+              <View style={styles.sefazModalHeader}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.sefazModalTitle}>Importar Nota por Foto (OCR)</Text>
+                  <Text style={styles.sefazModalSub} numberOfLines={1}>
+                    {ocrTargetMode === 'merge_draft'
+                      ? 'Os itens lidos serão adicionados à nota atual'
+                      : 'Leitura offline no aparelho (NF-e 55 e NFC-e 65)'}
+                  </Text>
+                </View>
+                <TouchableOpacity
+                  style={{ padding: 6 }}
+                  onPress={() => setOcrModalVisible(false)}
+                >
+                  <Ionicons name="close" size={24} color={colors.textPrimary} />
+                </TouchableOpacity>
+              </View>
+
+              {ocrStep === 'choose' ? (
+                <ScrollView
+                  contentContainerStyle={{ padding: 18, gap: 14, paddingBottom: modalBottomPad }}
+                  showsVerticalScrollIndicator={false}
+                >
+                  <View style={styles.ocrTipsCard}>
+                    <Ionicons name="bulb-outline" size={20} color="#6D28D9" />
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.ocrTipsTitle}>Dicas para uma leitura fiel</Text>
+                      <Text style={styles.ocrTipsText}>
+                        Apoie a nota em uma superfície plana e bem iluminada. Para notas grandes (DANFE A4 com muitos itens), você pode tirar 2 ou mais fotos pegando a tabela em partes e juntar tudo antes de aplicar.
+                      </Text>
+                    </View>
+                  </View>
+
+                  {Platform.OS !== 'web' ? (
+                    <>
+                      <TouchableOpacity
+                        style={[styles.primaryBtn, { backgroundColor: '#6D28D9', flexDirection: 'row', justifyContent: 'center', gap: 8, paddingVertical: 15 }]}
+                        onPress={openOcrCamera}
+                      >
+                        <Ionicons name="camera" size={20} color={colors.white} />
+                        <Text style={[styles.primaryBtnText, { fontSize: 15 }]}>Tirar Foto da Nota</Text>
+                      </TouchableOpacity>
+
+                      <TouchableOpacity
+                        style={[styles.secondaryBtn, { marginTop: 0, flexDirection: 'row', justifyContent: 'center', gap: 8, paddingVertical: 14, borderColor: '#C4B5FD', backgroundColor: '#F5F3FF' }]}
+                        onPress={() => handlePickOcrGallery(false)}
+                      >
+                        <Ionicons name="images-outline" size={20} color="#6D28D9" />
+                        <Text style={[styles.secondaryBtnText, { color: '#6D28D9', fontSize: 14 }]}>
+                          Escolher Foto da Galeria
+                        </Text>
+                      </TouchableOpacity>
+                    </>
+                  ) : (
+                    <View style={{ gap: 10 }}>
+                      <Text style={styles.fieldLabel}>
+                        OCR por câmera funciona nativamente no app Android/iOS. Na web, cole o texto da nota para testar o parser:
+                      </Text>
+                      <TextInput
+                        style={[styles.input, { minHeight: 130, textAlignVertical: 'top' }]}
+                        multiline
+                        value={ocrWebText}
+                        onChangeText={setOcrWebText}
+                        placeholder="Cole aqui o texto lido de uma DANFE ou cupom..."
+                      />
+                      <TouchableOpacity
+                        style={[styles.primaryBtn, { backgroundColor: '#6D28D9' }]}
+                        onPress={() => {
+                          const parsed = parseInvoiceOcrResult(ocrWebText);
+                          if (!parsed.ok) {
+                            Alert.alert('Texto vazio', 'Cole um texto com loja, valor ou itens.');
+                            return;
+                          }
+                          setOcrDraftData(parsed);
+                          setOcrPhotosCount(1);
+                          setOcrStep('review');
+                        }}
+                      >
+                        <Text style={styles.primaryBtnText}>Interpretar Texto</Text>
+                      </TouchableOpacity>
+                    </View>
+                  )}
+                </ScrollView>
+              ) : (
+                <View style={{ flex: 1 }}>
+                  {ocrProcessing ? (
+                    <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12, padding: 24 }}>
+                      <ActivityIndicator size="large" color="#6D28D9" />
+                      <Text style={{ fontSize: 15, fontWeight: '800', color: colors.textPrimary, textAlign: 'center' }}>
+                        Lendo texto da foto no aparelho...
+                      </Text>
+                      <Text style={{ fontSize: 12, color: colors.textSecondary, textAlign: 'center' }}>
+                        Reconstruindo linhas e colunas da tabela de produtos (offline).
+                      </Text>
+                    </View>
+                  ) : (
+                    <>
+                      <ScrollView
+                        showsVerticalScrollIndicator={true}
+                        contentContainerStyle={{ padding: 14, paddingBottom: 16 }}
+                      >
+                        <View style={styles.ocrSummaryCard}>
+                          {ocrPhotoUri ? (
+                            <Image source={{ uri: ocrPhotoUri }} style={styles.ocrThumb} />
+                          ) : (
+                            <View style={[styles.ocrThumb, { alignItems: 'center', justifyContent: 'center', backgroundColor: '#EDE9FE' }]}>
+                              <Ionicons name="document-text" size={24} color="#6D28D9" />
+                            </View>
+                          )}
+                          <View style={{ flex: 1 }}>
+                            <View style={styles.ocrCountBadge}>
+                              <Text style={styles.ocrCountBadgeText}>
+                                {ocrPhotosCount} foto(s) • {ocrDraftData?.items?.length || 0} item(ns)
+                              </Text>
+                            </View>
+                            <Text style={styles.ocrStoreName} numberOfLines={2}>
+                              {ocrDraftData?.storeName || 'Estabelecimento não identificado'}
+                            </Text>
+                            <Text style={styles.ocrTotalText}>
+                              Total detectado: {formatCurrencyBRL(ocrDraftData?.totalValue || 0)}
+                            </Text>
+                          </View>
+                        </View>
+
+                        <Text style={[styles.fieldLabel, { marginTop: 10 }]}>
+                          Itens identificados (toque na lixeira para remover linhas erradas):
+                        </Text>
+
+                        {!ocrDraftData?.items?.length ? (
+                          <View style={styles.ocrEmptyItems}>
+                            <Ionicons name="alert-circle-outline" size={24} color="#B45309" />
+                            <Text style={{ flex: 1, fontSize: 12, color: '#92400E', fontWeight: '600' }}>
+                              Nenhum item estruturado foi separado automaticamente. Tire uma foto mais próxima da tabela de itens ou verifique o texto lido abaixo.
+                            </Text>
+                          </View>
+                        ) : (
+                          ocrDraftData.items.map((it, idx) => (
+                            <View key={`${idx}_${it.name}`} style={styles.draftItemRow}>
+                              <View style={{ flex: 1, marginRight: 8 }}>
+                                <Text style={styles.draftItemText} numberOfLines={2}>
+                                  {it.qty} {it.unit || 'UN'} × {it.name}
+                                </Text>
+                                <Text style={{ fontSize: 11, color: colors.textSecondary }}>
+                                  Unit.: {formatCurrencyBRL(it.unitPrice)} • Total: {formatCurrencyBRL(it.total)}
+                                  {it.code ? ` • Cód ${it.code}` : ''}
+                                </Text>
+                              </View>
+                              <TouchableOpacity
+                                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                                onPress={() => {
+                                  setOcrDraftData((prev) => {
+                                    if (!prev) return prev;
+                                    const next = prev.items.filter((_, i) => i !== idx);
+                                    return { ...prev, items: next, itemsCount: next.length };
+                                  });
+                                }}
+                              >
+                                <Ionicons name="trash-outline" size={18} color={colors.red} />
+                              </TouchableOpacity>
+                            </View>
+                          ))
+                        )}
+
+                        <TouchableOpacity
+                          style={styles.ocrRawToggle}
+                          onPress={() => setOcrRawTextVisible((v) => !v)}
+                        >
+                          <Ionicons name={ocrRawTextVisible ? 'chevron-up' : 'chevron-down'} size={16} color={colors.textSecondary} />
+                          <Text style={styles.ocrRawToggleText}>
+                            {ocrRawTextVisible ? 'Ocultar texto lido pelo OCR' : 'Ver texto lido pelo OCR'}
+                          </Text>
+                        </TouchableOpacity>
+                        {ocrRawTextVisible && (
+                          <View style={styles.ocrRawBox}>
+                            <Text style={styles.ocrRawText}>
+                              {ocrDraftData?.rawText || '(vazio)'}
+                            </Text>
+                          </View>
+                        )}
+                      </ScrollView>
+
+                      <View style={[styles.sefazModalFooter, { paddingBottom: Math.max(10, insets.bottom + 8) }]}>
+                        <TouchableOpacity
+                          style={[styles.sefazModalSecBtn, { backgroundColor: '#F5F3FF', borderWidth: 1, borderColor: '#C4B5FD' }]}
+                          onPress={() => {
+                            if (Platform.OS === 'web') {
+                              setOcrStep('choose');
+                              return;
+                            }
+                            Alert.alert(
+                              'Adicionar outra foto',
+                              'Escolha como adicionar mais uma parte desta mesma nota:',
+                              [
+                                { text: 'Cancelar', style: 'cancel' },
+                                { text: 'Galeria', onPress: () => handlePickOcrGallery(true) },
+                                { text: 'Câmera', onPress: () => openOcrCamera() },
+                              ]
+                            );
+                          }}
+                        >
+                          <Ionicons name="add-circle-outline" size={16} color="#6D28D9" />
+                          <Text style={[styles.sefazModalSecText, { color: '#6D28D9' }]}>+ Mais 1 Foto</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={[styles.sefazModalPrimBtn, { backgroundColor: '#6D28D9' }]}
+                          onPress={handleApplyOcrToDraft}
+                        >
+                          <Ionicons name="checkmark-circle" size={17} color={colors.white} />
+                          <Text style={styles.sefazModalPrimText}>Aplicar na Nota</Text>
+                        </TouchableOpacity>
+                      </View>
+                    </>
+                  )}
+                </View>
+              )}
+            </View>
+          )}
         </SafeAreaView>
       </Modal>
 
@@ -2364,5 +2943,188 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '800',
     color: colors.white,
+  },
+  sefazOcrJumpBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    borderRadius: radius.full,
+    backgroundColor: '#F5F3FF',
+    borderWidth: 1,
+    borderColor: '#C4B5FD',
+  },
+  sefazOcrJumpText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#6D28D9',
+  },
+  ocrCamTopBar: {
+    position: 'absolute',
+    top: 12,
+    left: 14,
+    right: 14,
+    zIndex: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  ocrCamTopTitle: {
+    flex: 1,
+    textAlign: 'center',
+    color: colors.white,
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  ocrCamIconBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    backgroundColor: 'rgba(0,0,0,0.58)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  ocrCamFrameWrap: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  ocrCamFrame: {
+    width: '92%',
+    height: '62%',
+    borderWidth: 2,
+    borderColor: 'rgba(255,255,255,0.85)',
+    borderRadius: 16,
+    borderStyle: 'dashed',
+  },
+  ocrCamHint: {
+    marginTop: 12,
+    color: colors.white,
+    fontSize: 12,
+    fontWeight: '700',
+    backgroundColor: 'rgba(15,23,42,0.72)',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: radius.full,
+    textAlign: 'center',
+  },
+  ocrCamShutterWrap: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    alignItems: 'center',
+  },
+  ocrShutterBtn: {
+    width: 72,
+    height: 72,
+    borderRadius: 36,
+    backgroundColor: 'rgba(255,255,255,0.92)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 4,
+    borderColor: '#6D28D9',
+  },
+  ocrShutterInner: {
+    width: 54,
+    height: 54,
+    borderRadius: 27,
+    backgroundColor: colors.white,
+  },
+  ocrTipsCard: {
+    flexDirection: 'row',
+    gap: 10,
+    backgroundColor: '#F5F3FF',
+    borderWidth: 1,
+    borderColor: '#DDD6FE',
+    borderRadius: radius.lg,
+    padding: 14,
+  },
+  ocrTipsTitle: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: '#4C1D95',
+    marginBottom: 4,
+  },
+  ocrTipsText: {
+    fontSize: 12.5,
+    color: '#5B21B6',
+    lineHeight: 18,
+  },
+  ocrSummaryCard: {
+    flexDirection: 'row',
+    gap: 12,
+    backgroundColor: '#F8FAFC',
+    borderWidth: 1,
+    borderColor: colors.cardBorder,
+    borderRadius: radius.lg,
+    padding: 10,
+    alignItems: 'center',
+  },
+  ocrThumb: {
+    width: 58,
+    height: 74,
+    borderRadius: 8,
+    backgroundColor: '#E2E8F0',
+  },
+  ocrCountBadge: {
+    alignSelf: 'flex-start',
+    backgroundColor: '#EDE9FE',
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: radius.full,
+    marginBottom: 4,
+  },
+  ocrCountBadgeText: {
+    fontSize: 10.5,
+    fontWeight: '800',
+    color: '#6D28D9',
+  },
+  ocrStoreName: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: colors.textPrimary,
+  },
+  ocrTotalText: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: colors.primaryDark,
+    marginTop: 2,
+  },
+  ocrEmptyItems: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+    borderRadius: radius.md,
+    padding: 10,
+    marginBottom: 8,
+  },
+  ocrRawToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingVertical: 10,
+    marginTop: 8,
+  },
+  ocrRawToggleText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.textSecondary,
+  },
+  ocrRawBox: {
+    backgroundColor: '#0F172A',
+    borderRadius: radius.md,
+    padding: 10,
+  },
+  ocrRawText: {
+    color: '#E2E8F0',
+    fontSize: 11,
+    lineHeight: 16,
   },
 });

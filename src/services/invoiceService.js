@@ -357,7 +357,9 @@ export function parseSefazNfceHtml(html) {
     text.includes('NFCCabecalho') ||
     text.includes('fixo-prod-serv-descricao') ||
     text.includes('linhaShade') ||
-    /Valor\s+Total\s+da\s+(?:NFe|NFC-?e|Nota\s+Fiscal)/i.test(text);
+    /Valor\s+Total\s+da\s+(?:NFe|NFC-?e|Nota\s+Fiscal)/i.test(text) ||
+    (/Valor\s+Prod\.?/i.test(text) && /Valor\s+Unit\.?/i.test(text)) ||
+    (/Dados\s+da\s+NF-?e/i.test(text) && /Valor\s+total/i.test(text));
 
   if (hasCaptcha && !hasContent) {
     return { ok: false, blocked: true, reason: 'CAPTCHA exigido pelo portal SEFAZ' };
@@ -386,9 +388,11 @@ export function parseSefazNfceHtml(html) {
     text.match(/<div[^>]*id=["']u20["'][^>]*>([\s\S]*?)<\/div>/i) ||
     text.match(/<div[^>]*class=["'][^"']*txtTopo[^"']*["'][^>]*>([\s\S]*?)<\/div>/i) ||
     text.match(/class=["'][^"']*NFCCabecalho_Titulo[^"']*["'][^>]*>([\s\S]*?)<\/(?:td|div|span|b|strong)>/i) ||
-    text.match(/<label>\s*Nome\s*\/\s*Raz.{1,3}o\s*Social\s*<\/label>\s*<span[^>]*class=["'][^"']*(?:linha|multiline)[^"']*["'][^>]*>([\s\S]*?)<\/span>/i) ||
-    text.match(/<label>\s*Nome\s+Fantasia\s*<\/label>\s*<span[^>]*>([\s\S]*?)<\/span>/i);
-  const storeName = storeMatch ? decodeHtmlText(storeMatch[1]) : null;
+    text.match(/<label>\s*Nome\s*\/\s*Raz.{1,3}o\s*Social\s*<\/label>\s*<(?:span|p)[^>]*class=["'][^"']*(?:linha|multiline)[^"']*["'][^>]*>([\s\S]*?)<\/(?:span|p)>/i) ||
+    text.match(/Emitente[\s\S]{0,420}?Nome\s*\/\s*Raz.{1,3}o\s*Social[\s\S]{0,140}?<(?:span|p|td)[^>]*>([\s\S]*?)<\/(?:span|p|td)>/i) ||
+    text.match(/<label>\s*Nome\s+Fantasia\s*<\/label>\s*<(?:span|p)[^>]*>([\s\S]*?)<\/(?:span|p)>/i);
+  const storeNameRaw = storeMatch ? decodeHtmlText(storeMatch[1]) : null;
+  const storeName = storeNameRaw && !/^Dados\s+d[aeo]\s+/i.test(storeNameRaw) ? storeNameRaw : null;
 
   const cnpjMatch =
     text.match(/CNPJ\s*:?\s*([\d./-]{14,18})/i) ||
@@ -411,6 +415,7 @@ export function parseSefazNfceHtml(html) {
     text.match(/Valor\s+a\s+pagar\s*R?\$?:?[\s\S]{0,140}?<(?:td|span|b|strong|div)[^>]*>\s*R?\$?\s*([\d.,]+)\s*<\//i) ||
     text.match(/Valor\s+total\s*R?\$?:?[\s\S]{0,180}?totalNumb[^>]*>([\s\S]*?)<\/span>/i) ||
     text.match(/Valor\s+(?:a\s+pagar|Total)\s*R?\$?:?\s*<\/(?:td|th|label|span|strong|b)>[\s\S]{0,140}?>\s*R?\$?\s*([\d.,]+)\s*</i) ||
+    text.match(/Valor\s+total\s*<\/(?:td|th|label|span|strong|b)>[\s\S]{0,120}?<(?:td|span|p)[^>]*>\s*R?\$?\s*([\d.,]+)\s*<\/(?:td|span|p)>/i) ||
     text.match(/Valor\s+Total\s+dos\s+Produtos[\s\S]{0,180}?<span[^>]*>([\s\S]*?)<\/span>/i);
   let totalValue = totalPayMatch ? parseBrDecimal(totalPayMatch[1]) : null;
 
@@ -576,6 +581,60 @@ export function parseSefazNfceHtml(html) {
     }
   }
 
+  // Layout D: Portal Nacional NF-e Resumida / SEFAZ-BA nfenc Resumida (produtos com Valor Unit. & Valor Prod.)
+  let maskedItems = false;
+  let maskedCount = 0;
+  if (items.length === 0 && /Valor\s+Unit\.?/i.test(text) && /Valor\s+Prod\.?/i.test(text)) {
+    const tableMatches = text.matchAll(/<table[^>]*>([\s\S]*?)<\/table>/gi);
+    for (const tm of tableMatches) {
+      const tableHtml = tm[1];
+      if (!/Valor\s+Unit\.?/i.test(tableHtml) || !/Valor\s+Prod\.?/i.test(tableHtml)) continue;
+      const parsedRows = [];
+      let maskedRows = 0;
+      const trs = tableHtml.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi);
+      for (const tr of trs) {
+        const rowHtml = tr[1];
+        if (/<th\b/i.test(rowHtml)) continue;
+        const cells = Array.from(rowHtml.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi))
+          .map((c) => decodeHtmlText(c[1]))
+          .filter((c) => c.length > 0);
+        if (cells.length < 5) continue;
+        if (/^Valor\s+total/i.test(cells[0])) {
+          const tVal = parseBrDecimal(cells[cells.length - 1]);
+          if (tVal !== null && tVal > 0 && !(totalValue > 0)) totalValue = tVal;
+          continue;
+        }
+        const hasIndex = cells.length >= 6 && /^\d{1,4}$/.test(cells[0]);
+        const desc = hasIndex ? cells[1] : cells[0];
+        const qty = parseBrDecimal(hasIndex ? cells[2] : cells[1]) ?? 1;
+        const unit = (hasIndex ? cells[3] : cells[2]) || 'UN';
+        const unitPrice = parseBrDecimal(hasIndex ? cells[4] : cells[3]) ?? 0;
+        const totalItem = parseBrDecimal(hasIndex ? cells[5] : cells[4]) ?? Number((qty * unitPrice).toFixed(2));
+        if (!desc) continue;
+
+        const isMasked = /^[A-Za-z0-9À-ÿ]{1,2}\.{2,3}$|^[A-Za-z0-9À-ÿ]\*{2,}$/.test(desc.trim());
+        if (isMasked) maskedRows++;
+        parsedRows.push({
+          name: desc,
+          code: '',
+          qty,
+          unit: unit.toUpperCase(),
+          unitPrice: unitPrice > 0 ? unitPrice : qty > 0 ? Number((totalItem / qty).toFixed(2)) : totalItem,
+          total: totalItem,
+        });
+      }
+      if (parsedRows.length > 0) {
+        if (maskedRows > 0 && maskedRows >= Math.ceil(parsedRows.length * 0.5)) {
+          maskedItems = true;
+          maskedCount = parsedRows.length;
+        } else {
+          items.push(...parsedRows);
+        }
+        break;
+      }
+    }
+  }
+
   if ((totalValue === null || totalValue === 0) && items.length > 0) {
     const sumItems = items.reduce((acc, it) => acc + (Number(it.total) || Number(it.qty) * Number(it.unitPrice) || 0), 0);
     if (sumItems > 0) {
@@ -583,16 +642,21 @@ export function parseSefazNfceHtml(html) {
     }
   }
 
-  const parsedCount = itemsCountMatch ? parseInt(itemsCountMatch[1], 10) : items.length;
+  const parsedCount = Math.max(
+    itemsCountMatch ? parseInt(itemsCountMatch[1], 10) : 0,
+    items.length,
+    maskedCount
+  );
   const computedSub = totalValue !== null && discountValue ? Number((totalValue + discountValue).toFixed(2)) : totalValue;
 
-  if (!storeName && totalValue === null && items.length === 0) {
+  if (!storeName && totalValue === null && items.length === 0 && !maskedItems) {
     return { ok: false, blocked: hasCaptcha };
   }
 
   return {
     ok: true,
     blocked: false,
+    maskedItems,
     storeName,
     cnpj,
     issueDate,
@@ -630,6 +694,9 @@ const UF_NFCE_PORTAL_MAP = {
   AL: 'https://nfce.sefaz.al.gov.br/consultaNFCe.htm',
 };
 
+const NFE_BA_PORTAL_URL =
+  'http://nfe.sefaz.ba.gov.br/servicos/nfenc/Modulos/Geral/NFENC_consulta_chave_acesso.aspx';
+
 const NFE_NATIONAL_PORTAL_URL =
   'https://www.nfe.fazenda.gov.br/portal/consultaRecaptcha.aspx?tipoConsulta=resumo&tipoConteudo=7PhJ+gAVw2g=';
 
@@ -658,6 +725,9 @@ export function buildSefazLookupUrl(accessKey = '', qrUrl = '', state = '') {
     const ufCode = cleanKey.slice(0, 2);
     const modelCode = cleanKey.slice(20, 22);
     if (modelCode === '55') {
+      if (ufCode === '29') {
+        return NFE_BA_PORTAL_URL;
+      }
       return NFE_NATIONAL_PORTAL_URL;
     }
     if (ufCode === '29') {

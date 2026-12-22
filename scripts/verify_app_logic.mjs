@@ -106,6 +106,12 @@ const {
 } = loadSrcModule('src/services/danfePdfService.js');
 
 const {
+  reconstructOcrLinesFromBlocks,
+  parseInvoiceOcrResult,
+  mergeOcrItems,
+} = loadSrcModule('src/services/invoiceOcrService.js');
+
+const {
   generateDanfePdfBase64,
   generateInvoicesExcelBase64,
   generateInvoicesCsv,
@@ -1348,7 +1354,13 @@ assert.equal(
 );
 const nfe55Key = withValidDv('2926119320976505579555001000086666104857917');
 assert.ok(
-  buildSefazLookupUrl(nfe55Key, '', 'BA').includes('nfe.fazenda.gov.br/portal/consultaRecaptcha.aspx')
+  buildSefazLookupUrl(nfe55Key, '', 'BA').includes('nfe.sefaz.ba.gov.br/servicos/nfenc/Modulos/Geral/NFENC_consulta_chave_acesso.aspx'),
+  'NF-e modelo 55 da Bahia deve apontar para SEFAZ-BA nfenc'
+);
+const nfe55SpKey = withValidDv('3526119320976505579555001000086666104857917');
+assert.ok(
+  buildSefazLookupUrl(nfe55SpKey, '', 'SP').includes('nfe.fazenda.gov.br/portal/consultaRecaptcha.aspx'),
+  'NF-e modelo 55 de outros estados deve apontar para Portal Nacional'
 );
 
 // Teste 20: DANFE NF-e/NFC-e PDF vetorial puro JS (Code128C, xref byte-accurate, 8 itens e multipágina)
@@ -1453,6 +1465,140 @@ assertValidPdfXref(multiPdfText);
 assert.ok(multiPdfText.includes('FOLHA 1 / 2'));
 assert.ok(multiPdfText.includes('FOLHA 2 / 2'));
 assert.ok(multiPdfText.includes('ATACADAO S.A.'));
+
+// Teste 21: OCR offline de Foto da Nota (ML Kit bounding boxes DANFE A4, cupom 2 linhas, merge multi-foto e NF-e Resumida A...)
+const mockKeyBaNfe55 = withValidDv('2926120546872400014955004000723661143824637');
+const mockDanfeBlocks = {
+  text: '',
+  blocks: [
+    // Cabeçalho fora de ordem
+    { lines: [{ text: 'COMERCIAL DE ALIMENTOS GILMAR', frame: { top: 20, left: 20, width: 250, height: 18 } }] },
+    { lines: [{ text: 'CNPJ: 05.468.724/0001-49', frame: { top: 44, left: 20, width: 160, height: 14 } }] },
+    { lines: [{ text: 'CHAVE DE ACESSO', frame: { top: 70, left: 20, width: 120, height: 12 } }] },
+    { lines: [{ text: mockKeyBaNfe55.replace(/(\d{4})(?=\d)/g, '$1 '), frame: { top: 86, left: 20, width: 320, height: 14 } }] },
+    { lines: [{ text: 'DATA DA EMISSAO: 19/12/2026 07:39:57', frame: { top: 112, left: 20, width: 240, height: 14 } }] },
+    // Coluna VALOR TOTAL DA NOTA (valor na linha logo abaixo!)
+    { lines: [{ text: 'VALOR TOTAL DA NOTA', frame: { top: 140, left: 400, width: 140, height: 12 } }] },
+    { lines: [{ text: '2.463,86', frame: { top: 158, left: 430, width: 90, height: 16 } }] },
+    // Tabela DANFE onde CADA COLUNA veio em um bloco vertical separado do ML Kit!
+    {
+      lines: [
+        { text: 'AR025071 AGUA M INDAIA C/GAS 500ML', frame: { top: 210, left: 20, width: 200, height: 14 } },
+        { text: 'AR065152 CREME FERRERO NUTELLA', frame: { top: 232, left: 20, width: 200, height: 14 } },
+        { text: 'AR081970 SUCO YULO CITRICAS', frame: { top: 254, left: 20, width: 200, height: 14 } },
+        { text: 'AR045789 PAO INTEGRAL LIMIAR', frame: { top: 276, left: 20, width: 200, height: 14 } },
+        { text: 'AR063326 QUEIJO MUSSARELA', frame: { top: 298, left: 20, width: 200, height: 14 } },
+      ],
+    },
+    {
+      lines: [
+        { text: '22011000 040 5102 UND9', frame: { top: 211, left: 240, width: 110, height: 14 } },
+        { text: '18069000 000 5102 CX', frame: { top: 233, left: 240, width: 110, height: 14 } },
+        { text: '20099000 000 5102 FD', frame: { top: 255, left: 240, width: 110, height: 14 } },
+        { text: '19059090 000 5102 CX', frame: { top: 277, left: 240, width: 110, height: 14 } },
+        { text: '04061010 000 5102 KG', frame: { top: 299, left: 240, width: 110, height: 14 } },
+      ],
+    },
+    {
+      lines: [
+        { text: '36,0000', frame: { top: 210, left: 370, width: 50, height: 14 } },
+        { text: '1,0000', frame: { top: 232, left: 370, width: 50, height: 14 } },
+        { text: '2,0000', frame: { top: 254, left: 370, width: 50, height: 14 } },
+        { text: '10,0000', frame: { top: 276, left: 370, width: 50, height: 14 } },
+        { text: '4,0000', frame: { top: 298, left: 370, width: 50, height: 14 } },
+      ],
+    },
+    {
+      lines: [
+        { text: '1,6900', frame: { top: 210, left: 435, width: 48, height: 14 } },
+        { text: '109,0000', frame: { top: 232, left: 435, width: 48, height: 14 } },
+        { text: '40,3500', frame: { top: 254, left: 435, width: 48, height: 14 } },
+        { text: '6,9900', frame: { top: 276, left: 435, width: 48, height: 14 } },
+        { text: '88,9000', frame: { top: 298, left: 435, width: 48, height: 14 } },
+      ],
+    },
+    {
+      lines: [
+        { text: '60,84', frame: { top: 210, left: 500, width: 45, height: 14 } },
+        { text: '109,00', frame: { top: 232, left: 500, width: 45, height: 14 } },
+        { text: '80,70', frame: { top: 254, left: 500, width: 45, height: 14 } },
+        { text: '69,90', frame: { top: 276, left: 500, width: 45, height: 14 } },
+        { text: '355,60', frame: { top: 298, left: 500, width: 45, height: 14 } },
+      ],
+    },
+  ],
+};
+
+const reconLines = reconstructOcrLinesFromBlocks(mockDanfeBlocks);
+assert.ok(reconLines.some((l) => l.includes('AR025071') && l.includes('UND9') && l.includes('60,84')), 'Bounding-box deve reconstruir linha horizontal completa');
+const parsedOcrDanfe = parseInvoiceOcrResult(mockDanfeBlocks);
+assert.equal(parsedOcrDanfe.ok, true);
+assert.equal(parsedOcrDanfe.storeName, 'COMERCIAL DE ALIMENTOS GILMAR');
+assert.equal(parsedOcrDanfe.cnpj, '05.468.724/0001-49');
+assert.equal(parsedOcrDanfe.accessKey, mockKeyBaNfe55);
+assert.equal(parsedOcrDanfe.issueDate, '19/12/2026');
+assert.equal(parsedOcrDanfe.issueTime, '07:39:57');
+assert.equal(parsedOcrDanfe.totalValue, 2463.86);
+assert.equal(parsedOcrDanfe.items.length, 5, `Esperado 5 itens OCR DANFE, obteve ${parsedOcrDanfe.items.length}`);
+assert.equal(parsedOcrDanfe.items[0].code, 'AR025071');
+assert.equal(parsedOcrDanfe.items[0].name, 'AGUA M INDAIA C/GAS 500ML');
+assert.equal(parsedOcrDanfe.items[0].qty, 36);
+assert.equal(parsedOcrDanfe.items[0].unitPrice, 1.69);
+assert.equal(parsedOcrDanfe.items[0].total, 60.84);
+assert.equal(parsedOcrDanfe.items[4].unit, 'KG');
+assert.equal(parsedOcrDanfe.items[4].total, 355.6);
+
+// 21B: Cupom térmico NFC-e 2 linhas
+const thermalReceiptText = `
+  ATAKAREJO IGUATEMI
+  CNPJ: 73.849.952/0001-58
+  001 7894900011517 REFRIGERANTE COCA COLA 2L
+  2 UN x 8,49  16,98
+  002 7891000315507 CAFE PILAO TRADICIONAL 500G
+  1 UN x 25,97  25,97
+  VALOR A PAGAR R$ 42,95
+  Pix
+`;
+const parsedThermal = parseInvoiceOcrResult(thermalReceiptText);
+assert.equal(parsedThermal.ok, true);
+assert.equal(parsedThermal.items.length, 2);
+assert.equal(parsedThermal.items[0].qty, 2);
+assert.equal(parsedThermal.items[0].unitPrice, 8.49);
+assert.equal(parsedThermal.items[0].total, 16.98);
+assert.equal(parsedThermal.items[1].total, 25.97);
+assert.equal(parsedThermal.totalValue, 42.95);
+assert.equal(parsedThermal.paymentMethod, 'Pix');
+
+// 21C: Deduplicação multi-foto
+const mergedMulti = mergeOcrItems(
+  parsedOcrDanfe.items.slice(0, 3),
+  [parsedOcrDanfe.items[2], parsedOcrDanfe.items[3], parsedOcrDanfe.items[4]]
+);
+assert.equal(mergedMulti.length, 5, 'mergeOcrItems deve remover duplicata exata da sobreposição entre fotos');
+
+// 21D: Detecção de NF-e 55 Resumida mascarada (A..., B...) no Portal Nacional
+const maskedNfe55Html = `
+  <html><body>
+    <div>Emitente</div>
+    <table><tr><td><label>Nome / Razão Social</label><span class="linha">COMERCIAL DE ALIMENTOS GILMAR</span></td><td><label>CNPJ</label><span class="linha">05.468.724/0001-49</span></td></tr></table>
+    <table>
+      <thead><tr><th></th><th>Descrição</th><th>Quantidade</th><th>Unid. Com.</th><th>Valor Unit.</th><th>Valor Prod.</th></tr></thead>
+      <tbody>
+        <tr><td>1</td><td>A...</td><td>1,0000</td><td>CX</td><td>88,600</td><td>88,600</td></tr>
+        <tr><td>2</td><td>B...</td><td>2,0000</td><td>FD</td><td>40,350</td><td>80,700</td></tr>
+        <tr><td>3</td><td>W...</td><td>1,0000</td><td>DP</td><td>55,000</td><td>55,000</td></tr>
+        <tr><td colspan="5">Valor total</td><td>2.463,860</td></tr>
+      </tbody>
+    </table>
+  </body></html>
+`;
+const parsedMasked = parseSefazNfceHtml(maskedNfe55Html);
+assert.equal(parsedMasked.ok, true);
+assert.equal(parsedMasked.maskedItems, true);
+assert.equal(parsedMasked.storeName, 'COMERCIAL DE ALIMENTOS GILMAR');
+assert.equal(parsedMasked.totalValue, 2463.86);
+assert.equal(parsedMasked.itemsCount, 3);
+assert.equal(parsedMasked.items.length, 0, 'Itens mascarados A.../B... não devem ser salvos como nomes de produto');
 
 console.log('ALL VERIFICATION CHECKS PASSED:', {
   apkProducts: meta.totalApkProducts,
