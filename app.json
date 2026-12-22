@@ -2,7 +2,7 @@
   "expo": {
     "name": "BoaLista",
     "slug": "boalista-clone",
-    "version": "2.6.5",
+    "version": "2.6.6",
     "orientation": "portrait",
     "userInterfaceStyle": "light",
     "scheme": "boalista",
@@ -22,7 +22,7 @@
     },
     "android": {
       "package": "com.boalista.mobile",
-      "versionCode": 13,
+      "versionCode": 14,
       "adaptiveIcon": {
         "foregroundImage": "./assets/icon.png",
         "backgroundColor": "#15803D"

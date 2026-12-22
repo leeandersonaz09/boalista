@@ -24,8 +24,9 @@ import { databaseService } from '../services/databaseService';
 import { formatCurrencyBRL } from '../services/catalogEngine';
 import {
   formatAccessKey,
+  formatCnpj,
+  buildSefazLookupUrl,
   fetchAndEnrichInvoice,
-  enrichInvoiceWithSefazAndCatalog,
   parseSefazNfceHtml,
 } from '../services/invoiceService';
 import {
@@ -41,20 +42,189 @@ const CATEGORIES = ['Todas', 'Supermercado', 'Atacarejo', 'Farmácia', 'Combust�
 const PAYMENTS = ['Pix', 'Cartão Crédito', 'Cartão Débito', 'Dinheiro', 'Vale Alimentação'];
 const MODELS = ['NFC-e', 'NF-e', 'CF-e SAT'];
 
+const MOBILE_CHROME_UA =
+  'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36';
+
+const SEFAZ_DOM_OBSERVER_JS = `
+(function() {
+  if (window.__boaListaSefazObserverActive) return true;
+  window.__boaListaSefazObserverActive = true;
+  var attempt = 0;
+  function collectHtml() {
+    var html = document.documentElement ? document.documentElement.outerHTML : '';
+    var frames = document.querySelectorAll('iframe');
+    for (var i = 0; i < frames.length; i++) {
+      try {
+        if (frames[i].contentDocument && frames[i].contentDocument.documentElement) {
+          html += '\\n' + frames[i].contentDocument.documentElement.outerHTML;
+        }
+      } catch (e) {}
+    }
+    return html;
+  }
+  function check() {
+    attempt++;
+    try {
+      var html = collectHtml();
+      var ready = document.readyState === 'complete';
+      var hasItems = Boolean(
+        html.indexOf('tabResult') !== -1 ||
+        html.indexOf('txtTit') !== -1 ||
+        html.indexOf('NFCDetalhe_Item_Left') !== -1 ||
+        html.indexOf('fixo-prod-serv-descricao') !== -1 ||
+        /Valor\\s+a\\s+pagar/i.test(html) ||
+        /Valor\\s+Total\\s+da\\s+(?:NFe|NFC-?e|Nota\\s+Fiscal)/i.test(html)
+      );
+      var hasCaptcha = Boolean(
+        document.getElementById('img_captcha') ||
+        document.getElementById('txt_cod_antirobo') ||
+        document.querySelector('.g-recaptcha, .h-captcha, iframe[src*="recaptcha"]') ||
+        /NFCEC_anti_robo|validar\\s+captcha/i.test(html)
+      );
+      var infoEl = document.getElementById('lblInformacao');
+      var infoText = infoEl ? String(infoEl.textContent || '').trim() : '';
+      var hasError = Boolean(
+        infoText.length > 0 ||
+        /Hash\\s+QR\\s*Code|Par.{1,2}metros\\s+essenciais|n.{1,2}o\\s+encontrada/i.test(html)
+      );
+      if ((hasItems && ready) || hasCaptcha || hasError || attempt >= 22) {
+        window.__boaListaSefazObserverActive = false;
+        window.ReactNativeWebView.postMessage(JSON.stringify({
+          type: 'sefaz_dom',
+          url: window.location.href,
+          ready: ready,
+          hasItems: hasItems,
+          hasCaptcha: hasCaptcha,
+          hasError: hasError,
+          html: html
+        }));
+        return;
+      }
+    } catch (e) {}
+    setTimeout(check, 450);
+  }
+  setTimeout(check, 300);
+})();
+true;
+`;
+
+const SEFAZ_MANUAL_CAPTURE_JS = `
+(function() {
+  try {
+    var html = document.documentElement ? document.documentElement.outerHTML : '';
+    var frames = document.querySelectorAll('iframe');
+    for (var i = 0; i < frames.length; i++) {
+      try {
+        if (frames[i].contentDocument && frames[i].contentDocument.documentElement) {
+          html += '\\n' + frames[i].contentDocument.documentElement.outerHTML;
+        }
+      } catch (e) {}
+    }
+    window.ReactNativeWebView.postMessage(JSON.stringify({
+      type: 'sefaz_modal_dom',
+      auto: false,
+      url: window.location.href,
+      html: html
+    }));
+  } catch (e) {
+    window.ReactNativeWebView.postMessage(JSON.stringify({
+      type: 'sefaz_modal_dom',
+      auto: false,
+      url: '',
+      html: ''
+    }));
+  }
+})();
+true;
+`;
+
+function buildPrefillKeyAndAutoCaptureJs(accessKey) {
+  const safeKey = String(accessKey || '').replace(/\D/g, '').slice(0, 44);
+  return `
+(function() {
+  try {
+    var key = ${JSON.stringify(safeKey)};
+    if (key.length === 44) {
+      var inputs = document.querySelectorAll(
+        '#txt_chave_acesso, #ctl00_ContentPlaceHolder1_txtChaveAcessoAba, #ctl00_ContentPlaceHolder1_txtChaveAcessoResumo, input[maxlength="44"], input[maxlength="64"]'
+      );
+      for (var i = 0; i < inputs.length; i++) {
+        var inp = inputs[i];
+        var existing = String(inp.value || '').replace(/\\D/g, '');
+        if (!existing) {
+          inp.value = key;
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          inp.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      }
+    }
+    var html = document.documentElement ? document.documentElement.outerHTML : '';
+    var frames = document.querySelectorAll('iframe');
+    for (var j = 0; j < frames.length; j++) {
+      try {
+        if (frames[j].contentDocument && frames[j].contentDocument.documentElement) {
+          html += '\\n' + frames[j].contentDocument.documentElement.outerHTML;
+        }
+      } catch (e) {}
+    }
+    var hasItems = Boolean(
+      html.indexOf('tabResult') !== -1 ||
+      html.indexOf('NFCDetalhe_Item_Left') !== -1 ||
+      html.indexOf('fixo-prod-serv-descricao') !== -1 ||
+      html.indexOf('totalNumb') !== -1
+    );
+    if (hasItems && window.ReactNativeWebView) {
+      window.ReactNativeWebView.postMessage(JSON.stringify({
+        type: 'sefaz_modal_dom',
+        auto: true,
+        url: window.location.href,
+        html: html
+      }));
+    }
+  } catch (e) {}
+})();
+true;
+`;
+}
+
+function mergeParsedSefazIntoBase(base, parsedDom) {
+  return {
+    ...base,
+    storeName: parsedDom.storeName || base.storeName,
+    cnpj: parsedDom.cnpj ? formatCnpj(parsedDom.cnpj) : base.cnpj,
+    issueDate: parsedDom.issueDate || base.issueDate,
+    issueTime: parsedDom.issueTime || base.issueTime,
+    totalValue: parsedDom.totalValue ?? base.totalValue,
+    subtotalValue: parsedDom.subtotalValue ?? base.subtotalValue,
+    discountValue: parsedDom.discountValue ?? base.discountValue,
+    paymentMethod: parsedDom.paymentMethod || base.paymentMethod,
+    items: parsedDom.items?.length > 0 ? parsedDom.items : base.items || [],
+    itemsCount:
+      parsedDom.items?.length > 0
+        ? parsedDom.items.length
+        : parsedDom.itemsCount || base.itemsCount || 0,
+    notes: '',
+    sourceStatus: 'sefaz_ok',
+  };
+}
+
 function statusBadgeMeta(status) {
   if (status === 'sefaz_ok') {
     return { label: 'SEFAZ Completa', bg: '#DCFCE7', fg: '#15803D' };
   }
-  if (status === 'cnpj_only') {
-    return { label: 'CNPJ + SEFAZ', bg: '#DBEAFE', fg: '#1D4ED8' };
-  }
   if (status === 'sefaz_captcha') {
-    return { label: 'SEFAZ c/ CAPTCHA', bg: '#FEF3C7', fg: '#B45309' };
+    return { label: 'Confirmar na SEFAZ', bg: '#FEF3C7', fg: '#B45309' };
+  }
+  if (status === 'sefaz_error') {
+    return { label: 'Erro na SEFAZ', bg: '#FEE2E2', fg: '#B91C1C' };
+  }
+  if (status === 'cnpj_only') {
+    return { label: 'Dados Básicos (CNPJ)', bg: '#DBEAFE', fg: '#1D4ED8' };
   }
   if (status === 'manual') {
     return { label: 'Manual', bg: '#F1F5F9', fg: '#475569' };
   }
-  return { label: 'Chave + Cotação', bg: '#E0F2FE', fg: '#0369A1' };
+  return { label: 'Chave (Sem Itens)', bg: '#E0F2FE', fg: '#0369A1' };
 }
 
 function emptyDraft(userLoc) {
@@ -154,11 +324,19 @@ export default function InvoicesScreen() {
   const [exportScope, setExportScope] = useState('all'); // 'all' | 'filtered'
   const [refillingDraft, setRefillingDraft] = useState(false);
 
-  // Prioridade para QR Code ao escanear câmera + extrator WebView oculto
+  // Prioridade para QR Code ao escanear câmera + extrator WebView oculto + modal interativo SEFAZ
   const qrBufferTimerRef = useRef(null);
+  const [pendingBarcodeHint, setPendingBarcodeHint] = useState(false);
+  const hiddenWebRef = useRef(null);
   const [hiddenWebUrl, setHiddenWebUrl] = useState(null);
   const webExtractResolverRef = useRef(null);
   const hiddenWebTimerRef = useRef(null);
+
+  const sefazModalWebRef = useRef(null);
+  const [sefazModalVisible, setSefazModalVisible] = useState(false);
+  const [sefazModalUrl, setSefazModalUrl] = useState('');
+  const [sefazModalKey, setSefazModalKey] = useState('');
+  const [sefazModalLoading, setSefazModalLoading] = useState(false);
 
   useEffect(() => {
     return () => {
@@ -179,23 +357,141 @@ export default function InvoicesScreen() {
   );
   const hasActiveFilter = allInvoices.length > 0 && summary.list.length !== allInvoices.length;
 
+  const resolveHiddenWeb = (payload) => {
+    if (hiddenWebTimerRef.current) {
+      clearTimeout(hiddenWebTimerRef.current);
+      hiddenWebTimerRef.current = null;
+    }
+    const fn = webExtractResolverRef.current;
+    webExtractResolverRef.current = null;
+    setHiddenWebUrl(null);
+    if (fn) fn(payload);
+  };
+
   const extractSefazHtmlViaWebView = (url) => {
     if (!url || Platform.OS === 'web') return Promise.resolve(null);
     return new Promise((resolve) => {
       if (hiddenWebTimerRef.current) clearTimeout(hiddenWebTimerRef.current);
       webExtractResolverRef.current = resolve;
-      setHiddenWebUrl(
-        url.replace(/^https:\/\/(h?nfe\.sefaz\.ba\.gov\.br)/i, 'http://$1')
-      );
+      setHiddenWebUrl(buildSefazLookupUrl('', url, ''));
       hiddenWebTimerRef.current = setTimeout(() => {
-        if (webExtractResolverRef.current) {
-          const fn = webExtractResolverRef.current;
-          webExtractResolverRef.current = null;
-          setHiddenWebUrl(null);
-          fn(null);
-        }
-      }, 5500);
+        resolveHiddenWeb(null);
+      }, 14000);
     });
+  };
+
+  const openInteractiveSefazModal = (sourceObj) => {
+    const src = sourceObj || draft;
+    const url = buildSefazLookupUrl(src?.accessKey, src?.qrUrl, src?.state);
+    if (Platform.OS === 'web') {
+      Linking.openURL(url).catch(() => {});
+      Alert.alert(
+        'Portal SEFAZ aberto',
+        'No navegador, consulte a nota no portal oficial e depois preencha o total/itens aqui.'
+      );
+      return;
+    }
+    setSefazModalKey(String(src?.accessKey || '').replace(/\D/g, '').slice(0, 44));
+    setSefazModalUrl(url);
+    setSefazModalLoading(true);
+    setSefazModalVisible(true);
+  };
+
+  const handleHiddenWebViewMessage = (ev) => {
+    const raw = ev?.nativeEvent?.data;
+    if (!raw) return;
+    try {
+      const msg = JSON.parse(raw);
+      if (msg?.type !== 'sefaz_dom') return;
+      if (msg.hasItems) {
+        const parsed = parseSefazNfceHtml(msg.html);
+        if (parsed.ok && (parsed.items?.length > 0 || parsed.totalValue > 0)) {
+          resolveHiddenWeb({ status: 'sefaz_ok', parsed });
+          return;
+        }
+      }
+      if (msg.hasCaptcha) {
+        resolveHiddenWeb({ status: 'sefaz_captcha', url: msg.url || '' });
+        return;
+      }
+      if (msg.hasError) {
+        const parsedErr = parseSefazNfceHtml(msg.html);
+        resolveHiddenWeb({
+          status: 'sefaz_error',
+          sefazError: parsedErr?.sefazError || 'A SEFAZ retornou um erro ao abrir o QR Code.',
+        });
+        return;
+      }
+      if (msg.html) {
+        const parsedLast = parseSefazNfceHtml(msg.html);
+        if (parsedLast.ok && (parsedLast.items?.length > 0 || parsedLast.totalValue > 0)) {
+          resolveHiddenWeb({ status: 'sefaz_ok', parsed: parsedLast });
+          return;
+        }
+        if (parsedLast.blocked) {
+          resolveHiddenWeb({ status: 'sefaz_captcha', url: msg.url || '' });
+          return;
+        }
+        if (parsedLast.sefazError) {
+          resolveHiddenWeb({ status: 'sefaz_error', sefazError: parsedLast.sefazError });
+          return;
+        }
+      }
+      resolveHiddenWeb(null);
+    } catch (e) {
+      // ignora payload inválido
+    }
+  };
+
+  const handleSefazModalMessage = async (ev) => {
+    const raw = ev?.nativeEvent?.data;
+    if (!raw) return;
+    try {
+      const msg = JSON.parse(raw);
+      if (msg?.type !== 'sefaz_modal_dom') return;
+      const parsedDom = parseSefazNfceHtml(msg.html);
+      if (parsedDom.ok && (parsedDom.items?.length > 0 || parsedDom.totalValue > 0)) {
+        setSefazModalVisible(false);
+        setDraft((prev) => {
+          const base = {
+            ...prev,
+            totalValue: parseMoneyInput(prev.totalStr),
+            discountValue: parseMoneyInput(prev.discountStr),
+            itemsCount: parseInt(prev.itemsCountStr, 10) || (prev.items?.length || 0),
+          };
+          const merged = mergeParsedSefazIntoBase(base, parsedDom);
+          return {
+            ...draftFromInvoice(merged),
+            id: prev.id,
+            accessKey: prev.accessKey,
+            qrUrl: prev.qrUrl,
+            number: prev.number,
+            series: prev.series,
+            model: prev.model,
+            city: prev.city,
+            state: prev.state,
+            category: prev.category,
+          };
+        });
+        setFormVisible(true);
+        try {
+          await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        } catch (e) {}
+        Alert.alert(
+          'Nota importada da SEFAZ',
+          `${parsedDom.items?.length || 0} item(ns) capturado(s) • Total: ${formatCurrencyBRL(parsedDom.totalValue || 0)}`
+        );
+      } else if (!msg.auto) {
+        Alert.alert(
+          'Nota ainda não carregada',
+          'Aguarde o cupom/DANFE abrir na tela (se houver código de imagem/CAPTCHA, digite e toque em Consultar) e depois toque novamente em "Capturar Itens desta Tela".'
+        );
+      }
+    } catch (e) {
+      if (!raw.includes('"auto":true')) {
+        Alert.alert('Erro na leitura', 'Não foi possível ler os itens desta página ainda.');
+      }
+    }
   };
 
   const openScanner = async () => {
@@ -203,6 +499,7 @@ export default function InvoicesScreen() {
       clearTimeout(qrBufferTimerRef.current);
       qrBufferTimerRef.current = null;
     }
+    setPendingBarcodeHint(false);
     setScanLock(false);
     setEnriching(false);
     setPastedCode('');
@@ -219,6 +516,7 @@ export default function InvoicesScreen() {
       clearTimeout(qrBufferTimerRef.current);
       qrBufferTimerRef.current = null;
     }
+    setPendingBarcodeHint(false);
     setScanLock(true);
     setEnriching(true);
     try {
@@ -237,35 +535,23 @@ export default function InvoicesScreen() {
     }
 
     let finalInv = res.invoice;
-    // Se há QR URL e o fetch direto não trouxe os itens da SEFAZ no aparelho, usa WebView oculto
+    // Se há QR URL e o fetch direto não trouxe os itens/total da SEFAZ no aparelho, usa WebView oculto com observer
     if (res.needsWebViewFallback && finalInv.qrUrl && Platform.OS !== 'web') {
       try {
-        const html = await extractSefazHtmlViaWebView(finalInv.qrUrl);
-        if (html) {
-          const parsedDom = parseSefazNfceHtml(html);
-          if (parsedDom.ok && (parsedDom.items?.length > 0 || parsedDom.totalValue > 0)) {
-            finalInv = {
-              ...finalInv,
-              storeName: parsedDom.storeName || finalInv.storeName,
-              cnpj: parsedDom.cnpj ? finalInv.cnpj : finalInv.cnpj,
-              issueDate: parsedDom.issueDate || finalInv.issueDate,
-              issueTime: parsedDom.issueTime || finalInv.issueTime,
-              totalValue: parsedDom.totalValue ?? finalInv.totalValue,
-              subtotalValue: parsedDom.subtotalValue ?? finalInv.subtotalValue,
-              discountValue: parsedDom.discountValue ?? finalInv.discountValue,
-              paymentMethod: parsedDom.paymentMethod || finalInv.paymentMethod,
-              items: parsedDom.items?.length > 0 ? parsedDom.items : finalInv.items,
-              itemsCount:
-                parsedDom.items?.length > 0
-                  ? parsedDom.items.length
-                  : parsedDom.itemsCount || finalInv.itemsCount,
-              notes: '',
-              sourceStatus: 'sefaz_ok',
-            };
-          }
+        const webRes = await extractSefazHtmlViaWebView(finalInv.qrUrl);
+        if (webRes?.status === 'sefaz_ok' && webRes.parsed) {
+          finalInv = mergeParsedSefazIntoBase(finalInv, webRes.parsed);
+        } else if (webRes?.status === 'sefaz_captcha') {
+          finalInv = { ...finalInv, sourceStatus: 'sefaz_captcha' };
+        } else if (webRes?.status === 'sefaz_error') {
+          finalInv = {
+            ...finalInv,
+            sourceStatus: 'sefaz_error',
+            notes: webRes.sefazError ? `SEFAZ: ${webRes.sefazError}` : finalInv.notes,
+          };
         }
       } catch (e) {
-        // segue com os dados já enriquecidos
+        // segue com os dados já decodificados
       }
     }
 
@@ -277,25 +563,32 @@ export default function InvoicesScreen() {
 
   const handleCameraScanned = ({ type, data }) => {
     if (scanLock || enriching) return;
+    const raw = String(data || '');
     const isQrCode =
       type === 'qr' ||
-      /^https?:\/\//i.test(String(data)) ||
-      String(data).includes('?p=') ||
-      String(data).includes('|');
+      /^https?:\/\//i.test(raw) ||
+      raw.includes('?p=') ||
+      raw.includes('|');
     if (isQrCode) {
       if (qrBufferTimerRef.current) {
         clearTimeout(qrBufferTimerRef.current);
         qrBufferTimerRef.current = null;
       }
-      processScannedOrPasted(data);
+      setPendingBarcodeHint(false);
+      processScannedOrPasted(raw);
       return;
     }
-    // Se leu primeiro o código de barras 1D de 44 dígitos, aguarda 900ms pelo QR Code antes de travar
+    // Ignora códigos de barras menores que 44 dígitos (ex.: EAN de produtos)
+    const digitsOnly = raw.replace(/\D/g, '');
+    if (digitsOnly.length < 44) return;
+    // Se leu primeiro o código de barras 1D de 44 dígitos, aguarda 1800ms pelo QR Code antes de travar
     if (!qrBufferTimerRef.current) {
+      setPendingBarcodeHint(true);
       qrBufferTimerRef.current = setTimeout(() => {
         qrBufferTimerRef.current = null;
-        processScannedOrPasted(data);
-      }, 900);
+        setPendingBarcodeHint(false);
+        processScannedOrPasted(digitsOnly);
+      }, 1800);
     }
   };
 
@@ -304,34 +597,49 @@ export default function InvoicesScreen() {
     setRefillingDraft(true);
     try {
       const codeOrUrl = cur.qrUrl || cur.accessKey;
-      let nextInv = null;
+      let mergedInv = null;
       if (codeOrUrl) {
         const res = await fetchAndEnrichInvoice(codeOrUrl, userLoc, databaseService.getState());
         if (res.ok) {
-          nextInv = res.invoice;
+          let candidate = res.invoice;
+          if (res.needsWebViewFallback && candidate.qrUrl && Platform.OS !== 'web') {
+            const webRes = await extractSefazHtmlViaWebView(candidate.qrUrl);
+            if (webRes?.status === 'sefaz_ok' && webRes.parsed) {
+              candidate = mergeParsedSefazIntoBase(candidate, webRes.parsed);
+            } else if (webRes?.status === 'sefaz_captcha') {
+              candidate = { ...candidate, sourceStatus: 'sefaz_captcha' };
+            } else if (webRes?.status === 'sefaz_error') {
+              candidate = {
+                ...candidate,
+                sourceStatus: 'sefaz_error',
+                notes: webRes.sefazError ? `SEFAZ: ${webRes.sefazError}` : candidate.notes,
+              };
+            }
+          }
+          if (candidate.sourceStatus === 'sefaz_ok' && (candidate.items?.length > 0 || candidate.totalValue > 0)) {
+            mergedInv = candidate;
+          }
         }
       }
-      if (!nextInv) {
-        nextInv = await enrichInvoiceWithSefazAndCatalog(
-          {
-            ...cur,
-            totalValue: parseMoneyInput(cur.totalStr),
-            discountValue: parseMoneyInput(cur.discountStr),
-            itemsCount: parseInt(cur.itemsCountStr, 10) || (cur.items?.length || 0),
-          },
-          userLoc,
-          databaseService.getState()
+      if (mergedInv) {
+        setDraft((prev) => ({
+          ...draftFromInvoice({
+            ...mergedInv,
+            id: prev.id || cur.id || null,
+            storeName: mergedInv.storeName || prev.storeName,
+            accessKey: prev.accessKey || mergedInv.accessKey,
+            qrUrl: prev.qrUrl || mergedInv.qrUrl,
+          }),
+        }));
+        Alert.alert(
+          'Dados atualizados da SEFAZ',
+          `${mergedInv.items?.length || 0} item(ns) • Total: ${formatCurrencyBRL(mergedInv.totalValue || 0)}`
         );
+      } else {
+        openInteractiveSefazModal(cur);
       }
-      setDraft((prev) => ({
-        ...draftFromInvoice({
-          ...nextInv,
-          id: prev.id || cur.id || null,
-          storeName: prev.storeName || nextInv.storeName,
-        }),
-      }));
     } catch (e) {
-      Alert.alert('Recarregar', 'Não foi possível atualizar os dados da nota no momento.');
+      openInteractiveSefazModal(cur);
     } finally {
       setRefillingDraft(false);
     }
@@ -757,7 +1065,7 @@ export default function InvoicesScreen() {
                       facing="back"
                       enableTorch={torch}
                       barcodeScannerSettings={{
-                        barcodeTypes: ['qr', 'code128', 'ean13', 'itf14', 'pdf417'],
+                        barcodeTypes: ['qr', 'code128', 'itf14', 'pdf417'],
                       }}
                       onBarcodeScanned={scanLock ? undefined : handleCameraScanned}
                     />
@@ -766,7 +1074,9 @@ export default function InvoicesScreen() {
                       <Text style={styles.camHint}>
                         {enriching
                           ? 'Decodificando nota & consultando SEFAZ/CNPJ...'
-                          : 'Aponte para o QR Code ou Código de Barras'}
+                          : pendingBarcodeHint
+                            ? 'Chave 44 dígitos lida — aponte para o QR Code para puxar os itens...'
+                            : 'Aponte para o QR Code do cupom fiscal (ou código de barras de 44 dígitos)'}
                       </Text>
                       {enriching && <ActivityIndicator color={colors.white} style={{ marginTop: 8 }} />}
                     </View>
@@ -839,33 +1149,48 @@ export default function InvoicesScreen() {
                 <Ionicons name="information-circle" size={16} color={colors.primaryDark} />
                 <Text style={styles.statusBannerText}>
                   {draft.sourceStatus === 'sefaz_ok'
-                    ? 'Dados e itens extraídos automaticamente do portal SEFAZ.'
+                    ? 'Dados e itens reais extraídos diretamente do portal SEFAZ.'
                     : draft.sourceStatus === 'sefaz_captcha'
-                      ? 'SEFAZ pediu CAPTCHA: loja, itens e valor preenchidos pela chave e SEFAZ-BA.'
-                      : draft.sourceStatus === 'cnpj_only'
-                        ? 'Loja identificada via CNPJ com itens e cotações SEFAZ-BA.'
-                        : draft.sourceStatus === 'offline_key'
-                          ? 'Chave decodificada com cotações do mercado. Confira os campos abaixo.'
-                          : 'Preencha os dados principais da nota fiscal para guardar e exportar.'}
+                      ? 'A SEFAZ exigiu CAPTCHA. Toque em "Consultar na SEFAZ e Importar Itens" para confirmar e importar os itens reais.'
+                      : draft.sourceStatus === 'sefaz_error'
+                        ? `A SEFAZ retornou um erro ao abrir o QR Code.${draft.notes ? ` (${draft.notes})` : ''} Você pode tentar no portal ou preencher manualmente.`
+                        : draft.sourceStatus === 'cnpj_only'
+                          ? 'Loja identificada via CNPJ. Chave de 44 dígitos não traz itens/total — consulte na SEFAZ para importar os dados reais.'
+                          : draft.sourceStatus === 'offline_key'
+                            ? 'Chave de 44 dígitos decodificada (sem itens/total embutidos). Toque em "Consultar na SEFAZ e Importar Itens" ou preencha abaixo.'
+                            : 'Preencha os dados principais da nota fiscal para guardar e exportar.'}
                 </Text>
               </View>
 
-              <TouchableOpacity
-                style={styles.refillBtn}
-                disabled={refillingDraft}
-                onPress={() => handleRefillDraftData(null)}
-              >
-                {refillingDraft ? (
-                  <ActivityIndicator size="small" color={colors.primaryDark} />
-                ) : (
-                  <Ionicons name="refresh-circle" size={18} color={colors.primaryDark} />
-                )}
-                <Text style={styles.refillBtnText}>
-                  {refillingDraft
-                    ? 'Preenchendo dados e itens...'
-                    : 'Preencher / Recarregar Dados e Itens da Nota'}
-                </Text>
-              </TouchableOpacity>
+              {(Boolean(draft.qrUrl) || Boolean(draft.accessKey)) && (
+                <View style={{ gap: 8, marginBottom: 12 }}>
+                  <TouchableOpacity
+                    style={[styles.primaryBtn, { flexDirection: 'row', justifyContent: 'center', gap: 7 }]}
+                    onPress={() => openInteractiveSefazModal(draft)}
+                  >
+                    <Ionicons name="globe-outline" size={18} color={colors.white} />
+                    <Text style={styles.primaryBtnText}>Consultar na SEFAZ e Importar Itens</Text>
+                  </TouchableOpacity>
+                  {Boolean(draft.qrUrl) && (
+                    <TouchableOpacity
+                      style={[styles.refillBtn, { marginBottom: 0 }]}
+                      disabled={refillingDraft}
+                      onPress={() => handleRefillDraftData(null)}
+                    >
+                      {refillingDraft ? (
+                        <ActivityIndicator size="small" color={colors.primaryDark} />
+                      ) : (
+                        <Ionicons name="refresh-circle" size={18} color={colors.primaryDark} />
+                      )}
+                      <Text style={styles.refillBtnText}>
+                        {refillingDraft
+                          ? 'Tentando importar automaticamente...'
+                          : 'Recarregar Automático via QR Code'}
+                      </Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+              )}
 
               <Text style={styles.fieldLabel}>Estabelecimento / Mercado *</Text>
               <TextInput
@@ -1215,7 +1540,21 @@ export default function InvoicesScreen() {
                     <Text style={styles.detailActionPrimaryText}>Exportar Nota (.xlsx)</Text>
                   </TouchableOpacity>
 
-                  {detailInvoice.qrUrl ? (
+                  {(detailInvoice.qrUrl || detailInvoice.accessKey) && !detailInvoice.items?.length ? (
+                    <TouchableOpacity
+                      style={styles.detailActionSec}
+                      onPress={() => {
+                        const target = detailInvoice;
+                        setDetailInvoice(null);
+                        setDraft(draftFromInvoice(target));
+                        setFormVisible(true);
+                        openInteractiveSefazModal(target);
+                      }}
+                    >
+                      <Ionicons name="cloud-download-outline" size={16} color={colors.primaryDark} />
+                      <Text style={styles.detailActionSecText}>Importar Itens</Text>
+                    </TouchableOpacity>
+                  ) : detailInvoice.qrUrl ? (
                     <TouchableOpacity
                       style={styles.detailActionSec}
                       onPress={() => Linking.openURL(detailInvoice.qrUrl).catch(() => {})}
@@ -1234,9 +1573,6 @@ export default function InvoicesScreen() {
                       setDetailInvoice(null);
                       setDraft(draftFromInvoice(target));
                       setFormVisible(true);
-                      if ((Number(target.totalValue) || 0) <= 0 || !target.items?.length) {
-                        handleRefillDraftData(target);
-                      }
                     }}
                   >
                     <Ionicons name="create-outline" size={16} color={colors.primaryDark} />
@@ -1334,46 +1670,108 @@ export default function InvoicesScreen() {
         </View>
       </Modal>
 
-      {/* WebView oculto para ler DOM da SEFAZ caso fetch direto falhe no celular */}
+      {/* Modal 5: Consulta Oficial SEFAZ (para CAPTCHA / Chave 44 dígitos / JS) */}
+      <Modal
+        visible={sefazModalVisible && Platform.OS !== 'web'}
+        animationType="slide"
+        onRequestClose={() => setSefazModalVisible(false)}
+      >
+        <SafeAreaView style={{ flex: 1, backgroundColor: colors.white }} edges={['top', 'bottom']}>
+          <View style={styles.sefazModalHeader}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.sefazModalTitle}>Consulta Oficial SEFAZ</Text>
+              <Text style={styles.sefazModalSub} numberOfLines={1}>
+                {sefazModalKey
+                  ? 'Chave pré-preenchida • confirme o código se solicitado'
+                  : 'Aguarde o cupom abrir para importar itens e valor total'}
+              </Text>
+            </View>
+            <TouchableOpacity
+              style={{ padding: 6 }}
+              onPress={() => setSefazModalVisible(false)}
+            >
+              <Ionicons name="close" size={24} color={colors.textPrimary} />
+            </TouchableOpacity>
+          </View>
+
+          {sefazModalLoading && (
+            <View style={styles.sefazModalLoadingBar}>
+              <ActivityIndicator size="small" color={colors.primary} />
+              <Text style={styles.sefazModalLoadingText}>Carregando portal SEFAZ...</Text>
+            </View>
+          )}
+
+          {Platform.OS !== 'web' && Boolean(sefazModalUrl) && (
+            <WebView
+              ref={sefazModalWebRef}
+              source={{ uri: sefazModalUrl }}
+              javaScriptEnabled
+              domStorageEnabled
+              sharedCookiesEnabled
+              thirdPartyCookiesEnabled
+              mixedContentMode="always"
+              userAgent={MOBILE_CHROME_UA}
+              style={{ flex: 1 }}
+              onLoadStart={() => setSefazModalLoading(true)}
+              onLoadEnd={() => {
+                setSefazModalLoading(false);
+                sefazModalWebRef.current?.injectJavaScript(
+                  buildPrefillKeyAndAutoCaptureJs(sefazModalKey)
+                );
+              }}
+              onMessage={handleSefazModalMessage}
+              onError={() => {
+                setSefazModalLoading(false);
+              }}
+            />
+          )}
+
+          <View style={styles.sefazModalFooter}>
+            {Boolean(sefazModalKey) && (
+              <TouchableOpacity
+                style={styles.sefazModalSecBtn}
+                onPress={async () => {
+                  try {
+                    await Clipboard.setStringAsync(sefazModalKey);
+                  } catch (e) {}
+                  Alert.alert('Chave copiada', 'Chave de acesso de 44 dígitos copiada.');
+                }}
+              >
+                <Ionicons name="copy-outline" size={16} color={colors.primaryDark} />
+                <Text style={styles.sefazModalSecText}>Copiar Chave</Text>
+              </TouchableOpacity>
+            )}
+            <TouchableOpacity
+              style={styles.sefazModalPrimBtn}
+              onPress={() => {
+                sefazModalWebRef.current?.injectJavaScript(SEFAZ_MANUAL_CAPTURE_JS);
+              }}
+            >
+              <Ionicons name="download-outline" size={17} color={colors.white} />
+              <Text style={styles.sefazModalPrimText}>Capturar Itens desta Tela</Text>
+            </TouchableOpacity>
+          </View>
+        </SafeAreaView>
+      </Modal>
+
+      {/* WebView oculto para ler DOM da SEFAZ com observer após redirects */}
       {Boolean(hiddenWebUrl) && Platform.OS !== 'web' && (
         <View style={{ width: 1, height: 1, opacity: 0.01, position: 'absolute', left: -9999 }} pointerEvents="none">
           <WebView
+            ref={hiddenWebRef}
             source={{ uri: hiddenWebUrl }}
             javaScriptEnabled
             domStorageEnabled
+            sharedCookiesEnabled
+            thirdPartyCookiesEnabled
             mixedContentMode="always"
-            injectedJavaScript={`
-              setTimeout(function() {
-                try {
-                  var html = document.documentElement ? document.documentElement.outerHTML : '';
-                  var frames = document.querySelectorAll('iframe');
-                  for (var i = 0; i < frames.length; i++) {
-                    try {
-                      if (frames[i].contentDocument && frames[i].contentDocument.documentElement) {
-                        html += '\\n' + frames[i].contentDocument.documentElement.outerHTML;
-                      }
-                    } catch (e) {}
-                  }
-                  window.ReactNativeWebView.postMessage(html);
-                } catch (e) {
-                  window.ReactNativeWebView.postMessage('');
-                }
-              }, 1100);
-              true;
-            `}
-            onMessage={(ev) => {
-              if (hiddenWebTimerRef.current) clearTimeout(hiddenWebTimerRef.current);
-              const fn = webExtractResolverRef.current;
-              webExtractResolverRef.current = null;
-              setHiddenWebUrl(null);
-              if (fn) fn(ev?.nativeEvent?.data || null);
+            userAgent={MOBILE_CHROME_UA}
+            onLoadEnd={() => {
+              hiddenWebRef.current?.injectJavaScript(SEFAZ_DOM_OBSERVER_JS);
             }}
+            onMessage={handleHiddenWebViewMessage}
             onError={() => {
-              if (hiddenWebTimerRef.current) clearTimeout(hiddenWebTimerRef.current);
-              const fn = webExtractResolverRef.current;
-              webExtractResolverRef.current = null;
-              setHiddenWebUrl(null);
-              if (fn) fn(null);
+              resolveHiddenWeb(null);
             }}
           />
         </View>
@@ -1826,6 +2224,83 @@ const styles = StyleSheet.create({
     color: colors.textSecondary,
   },
   scopePillTextActive: {
+    color: colors.white,
+  },
+  sefazModalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.divider,
+    backgroundColor: colors.white,
+    gap: 8,
+  },
+  sefazModalTitle: {
+    fontSize: 16,
+    fontWeight: '900',
+    color: colors.textPrimary,
+  },
+  sefazModalSub: {
+    fontSize: 11,
+    color: colors.textSecondary,
+    marginTop: 1,
+  },
+  sefazModalLoadingBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    backgroundColor: colors.primaryTint,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.primarySoft,
+  },
+  sefazModalLoadingText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.primaryDark,
+  },
+  sefazModalFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderTopWidth: 1,
+    borderTopColor: colors.divider,
+    backgroundColor: colors.white,
+  },
+  sefazModalSecBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingHorizontal: 12,
+    paddingVertical: 12,
+    borderRadius: radius.md,
+    backgroundColor: colors.primarySoft,
+  },
+  sefazModalSecText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: colors.primaryDark,
+  },
+  sefazModalPrimBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderRadius: radius.md,
+    backgroundColor: colors.primary,
+  },
+  sefazModalPrimText: {
+    fontSize: 13,
+    fontWeight: '800',
     color: colors.white,
   },
 });

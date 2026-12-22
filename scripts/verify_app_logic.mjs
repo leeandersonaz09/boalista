@@ -93,8 +93,10 @@ const {
 
 const {
   validateAccessKeyMod11,
+  parseBrDecimal,
   parseInvoiceCodeInput,
   parseSefazNfceHtml,
+  buildSefazLookupUrl,
   enrichInvoiceWithSefazAndCatalog,
 } = loadSrcModule('src/services/invoiceService.js');
 
@@ -527,7 +529,11 @@ assert.equal(parsedSefaz.totalValue, 70);
 assert.equal(parsedSefaz.discountValue, 3.7);
 assert.equal(parsedSefaz.paymentMethod, 'Pix');
 assert.equal(parsedSefaz.items.length, 2);
+assert.equal(parsedSefaz.items[0].qty, 2);
+assert.equal(parsedSefaz.items[0].unitPrice, 27.9);
 assert.equal(parsedSefaz.items[0].total, 55.8);
+assert.equal(parsedSefaz.items[1].qty, 1);
+assert.equal(parsedSefaz.items[1].unitPrice, 17.9);
 
 const captchaHtml = '<html><body><div class="g-recaptcha"></div>Validar Captcha</body></html>';
 const blockedSefaz = parseSefazNfceHtml(captchaHtml);
@@ -812,7 +818,10 @@ const offlineEnrichedInv = await enrichInvoiceWithSefazAndCatalog(
   { city: 'Salvador', state: 'BA' },
   state
 );
-assert.ok(offlineEnrichedInv.totalValue > 0 && offlineEnrichedInv.items.length >= 1, 'Nota 44 dígitos sem valor deve preencher itens e valor automaticamente');
+assert.equal(offlineEnrichedInv.items.length, 0, 'Nota 44 dígitos sem itens da SEFAZ NÃO deve inventar itens fictícios');
+assert.equal(offlineEnrichedInv.totalValue, 0, 'Nota 44 dígitos sem total real NÃO deve inventar valor total');
+assert.equal(offlineEnrichedInv.groupId, 'atacadao');
+assert.equal(offlineEnrichedInv.category, 'Atacarejo');
 
 // Teste 16 (v2.6.3): Exportação sem truncamento (auto-fit .xlsx, CSV sem ="" com aspas, HTML A4 tfoot, Lista de Compras e timestamp único)
 const longProdName = 'Azeite de Oliva Extra Virgem Importado Prensado a Frio Garrafa Escura 500ml Especial';
@@ -1191,6 +1200,150 @@ console.log('MIGRATION REPORT (78 ITEMS):', {
   customProductsSynced: migReport1.customProductsSynced,
   secondRunChanged: migRun2.report.totalChanged,
 });
+
+// Teste 19: Regressão SEFAZ-BA XSLT real (nfce.xsl, Emitente/ProdutosServicos/Totais.xsl, DANFE Desktop, erro QR, CAPTCHA e URLs)
+assert.equal(parseBrDecimal('<strong>Qtde.:</strong> 2'), 2);
+assert.equal(parseBrDecimal('<strong>Qtde.:</strong> 1,500'), 1.5);
+assert.equal(parseBrDecimal('<strong>Vl. Unit.:</strong>&nbsp;9'), 9);
+assert.equal(parseBrDecimal('R$ 1.249,90'), 1249.9);
+assert.equal(parseBrDecimal('149.90'), 149.9);
+
+const realNfceXslHtml = `
+  <div id="u20" class="txtTopo">ATACADAO S.A.</div>
+  <div class="text">CNPJ: 93.209.765/0557-95</div>
+  <table id="tabResult">
+    <tr id="Item + 1">
+      <td valign="top"><span class="txtTit">ARROZ TIO JOAO 1KG</span><span class="RCod">(C&oacute;digo: 7891234567890)</span><br/>
+        <span class="Rqtd"><strong>Qtde.:</strong> 2</span>
+        <span class="RUN"><strong>UN: </strong>UN</span>
+        <span class="RvlUnit"><strong>Vl. Unit.:</strong>&nbsp;7,50</span></td>
+      <td align="right" valign="top" class="txtTit noWrap">Vl. Total<br />
+        <span class="valor">15,00</span>
+      </td>
+    </tr>
+    <tr id="Item + 2">
+      <td valign="top"><span class="txtTit">REFRIGERANTE COCA COLA 2L</span><span class="RCod">(Código: 7894900011517)</span><br/>
+        <span class="Rqtd"><strong>Qtde.:</strong> 1</span>
+        <span class="RUN"><strong>UN: </strong>UN</span>
+        <span class="RvlUnit"><strong>Vl. Unit.:</strong>&nbsp;9</span></td>
+      <td align="right" valign="top" class="txtTit noWrap">Vl. Total<br />
+        <span class="valor">9,00</span>
+      </td>
+    </tr>
+  </table>
+  <div id="totalNota" class="txtRight">
+    <div id="linhaTotal"><label>Qtd. total de itens:</label><span class="totalNumb">2</span></div>
+    <div id="linhaTotal" class="linhaShade"><label>Valor a pagar R$:</label><span class="totalNumb txtMax">24,00</span></div>
+  </div>
+  <li><strong> Emissão: </strong> 21/11/2026 18:30:00 - Via Consumidor</li>
+`;
+const parsedRealNfceXsl = parseSefazNfceHtml(realNfceXslHtml);
+assert.equal(parsedRealNfceXsl.ok, true);
+assert.equal(parsedRealNfceXsl.storeName, 'ATACADAO S.A.');
+assert.equal(parsedRealNfceXsl.cnpj, '93209765055795');
+assert.equal(parsedRealNfceXsl.issueDate, '21/11/2026');
+assert.equal(parsedRealNfceXsl.issueTime, '18:30:00');
+assert.equal(parsedRealNfceXsl.totalValue, 24);
+assert.equal(parsedRealNfceXsl.items.length, 2);
+assert.equal(parsedRealNfceXsl.items[0].qty, 2);
+assert.equal(parsedRealNfceXsl.items[0].unitPrice, 7.5);
+assert.equal(parsedRealNfceXsl.items[0].total, 15);
+assert.equal(parsedRealNfceXsl.items[0].code, '7891234567890');
+assert.equal(parsedRealNfceXsl.items[1].qty, 1);
+assert.equal(parsedRealNfceXsl.items[1].unitPrice, 9);
+assert.equal(parsedRealNfceXsl.items[1].total, 9);
+
+const realAbasXslHtml = `
+  <div id="Emitente">
+    <td><label>Nome / Razão Social</label><span class="multiline">ATACADAO S.A.</span></td>
+    <td><label>CNPJ</label><span class="linha">93.209.765/0557-95</span></td>
+  </div>
+  <table class="toggle">
+    <tr class="highlighted">
+      <td class="fixo-prod-serv-numero"><label>Número</label><span class="linha">1</span></td>
+      <td class="fixo-prod-serv-descricao"><label>Descrição</label><span class="multiline">ARROZ TIO JOAO 1KG</span></td>
+      <td class="fixo-prod-serv-qtd"><label>Qtd.</label><span class="linha">2,0000</span></td>
+      <td class="fixo-prod-serv-uc"><label>Unidade Comercial</label><span class="linha">UN</span></td>
+      <td class="fixo-prod-serv-vb"><label>Valor (R$)</label><span class="linha">15,00</span></td>
+    </tr>
+  </table>
+  <table class="toggable" id="table-1">
+    <tr>
+      <td><label>Código do Produto</label><span class="linha">7891234567890</span></td>
+      <td><label>Código EAN Comercial</label><span class="linha">SEM GTIN</span></td>
+      <td><label>Valor unitário de comercialização</label><span class="linha">7,50</span></td>
+    </tr>
+  </table>
+  <div id="Totais">
+    <td><label>Valor Total da NFe</label><span class="linha">24,00</span></td>
+  </div>
+`;
+const parsedRealAbas = parseSefazNfceHtml(realAbasXslHtml);
+assert.equal(parsedRealAbas.ok, true);
+assert.equal(parsedRealAbas.storeName, 'ATACADAO S.A.');
+assert.equal(parsedRealAbas.items.length, 1);
+assert.equal(parsedRealAbas.items[0].code, '7891234567890');
+assert.equal(parsedRealAbas.items[0].qty, 2);
+assert.equal(parsedRealAbas.items[0].unitPrice, 7.5);
+assert.equal(parsedRealAbas.totalValue, 24);
+
+const realDesktopDanfeHtml = `
+  <table>
+    <tr><td class="NFCCabecalho_Titulo">ATACADAO S.A.</td></tr>
+    <tr><td>CNPJ: 93.209.765/0557-95</td></tr>
+    <tr>
+      <td class="NFCDetalhe_Item_Center">Código</td>
+      <td class="NFCDetalhe_Item_Left">Descrição</td>
+      <td class="NFCDetalhe_Item_Right">Qtde.</td>
+      <td class="NFCDetalhe_Item_Center">UN</td>
+      <td class="NFCDetalhe_Item_Right">Vl. Unit.</td>
+      <td class="NFCDetalhe_Item_Right">Vl. Total</td>
+    </tr>
+    <tr>
+      <td class="NFCDetalhe_Item_Center">123456</td>
+      <td class="NFCDetalhe_Item_Left">LEITE INTEGRAL ITALAC 1L</td>
+      <td class="NFCDetalhe_Item_Right">3</td>
+      <td class="NFCDetalhe_Item_Center">UN</td>
+      <td class="NFCDetalhe_Item_Right">R$ 4,99</td>
+      <td class="NFCDetalhe_Item_Right">R$ 14,97</td>
+    </tr>
+  </table>
+  <table><tr><td>Valor a pagar R$</td><td>R$ 14,97</td></tr></table>
+`;
+const parsedDesktop = parseSefazNfceHtml(realDesktopDanfeHtml);
+assert.equal(parsedDesktop.ok, true);
+assert.equal(parsedDesktop.storeName, 'ATACADAO S.A.');
+assert.equal(parsedDesktop.items.length, 1);
+assert.equal(parsedDesktop.items[0].code, '123456');
+assert.equal(parsedDesktop.items[0].name, 'LEITE INTEGRAL ITALAC 1L');
+assert.equal(parsedDesktop.items[0].qty, 3);
+assert.equal(parsedDesktop.items[0].unitPrice, 4.99);
+assert.equal(parsedDesktop.items[0].total, 14.97);
+assert.equal(parsedDesktop.totalValue, 14.97);
+
+const qrErrHtml = '<html><body><span id="lblInformacao" class="validacao">[QRCode v2.00]: 100 - Hash QR Code inválido.</span></body></html>';
+const parsedQrErr = parseSefazNfceHtml(qrErrHtml);
+assert.equal(parsedQrErr.ok, false);
+assert.equal(parsedQrErr.blocked, false);
+assert.ok(String(parsedQrErr.sefazError || '').includes('Hash QR Code'));
+
+const baCaptchaHtml = '<html><body><input name="txt_cod_antirobo" id="txt_cod_antirobo" /><img id="img_captcha" src="../AntiRobo/NFCEC_anti_robo.aspx" /></body></html>';
+const parsedBaCaptcha = parseSefazNfceHtml(baCaptchaHtml);
+assert.equal(parsedBaCaptcha.ok, false);
+assert.equal(parsedBaCaptcha.blocked, true);
+
+assert.equal(
+  buildSefazLookupUrl('', 'https://nfe.sefaz.ba.gov.br/servicos/nfce/qrcode.aspx?p=ABC|2|1|1|HASH', 'BA'),
+  'http://nfe.sefaz.ba.gov.br/servicos/nfce/qrcode.aspx?p=ABC|2|1|1|HASH'
+);
+assert.equal(
+  buildSefazLookupUrl(barAtacadao.accessKey, '', 'BA'),
+  'http://nfe.sefaz.ba.gov.br/servicos/nfce/Modulos/Geral/NFCEC_consulta_chave_acesso.aspx'
+);
+const nfe55Key = withValidDv('2926119320976505579555001000086666104857917');
+assert.ok(
+  buildSefazLookupUrl(nfe55Key, '', 'BA').includes('nfe.fazenda.gov.br/portal/consultaRecaptcha.aspx')
+);
 
 console.log('ALL VERIFICATION CHECKS PASSED:', {
   apkProducts: meta.totalApkProducts,

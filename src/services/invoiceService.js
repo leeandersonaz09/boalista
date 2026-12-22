@@ -5,7 +5,6 @@
 
 import { inferStoreGroupId, normalizeBrazilianState } from './locationService';
 import { normalizeText } from './catalogEngine';
-import { searchSefazBaPrecoDaHora } from './sefazBaService';
 
 export const UF_CODE_MAP = {
   '11': 'RO',
@@ -43,28 +42,84 @@ const MODEL_LABELS = {
   '59': 'CF-e SAT',
 };
 
+const NAMED_HTML_ENTITIES = {
+  amp: '&',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  lt: '<',
+  gt: '>',
+  aacute: 'á',
+  eacute: 'é',
+  iacute: 'í',
+  oacute: 'ó',
+  uacute: 'ú',
+  agrave: 'à',
+  egrave: 'è',
+  igrave: 'ì',
+  ograve: 'ò',
+  ugrave: 'ù',
+  atilde: 'ã',
+  otilde: 'õ',
+  ntilde: 'ñ',
+  acirc: 'â',
+  ecirc: 'ê',
+  icirc: 'î',
+  ocirc: 'ô',
+  ucirc: 'û',
+  ccedil: 'ç',
+  uuml: 'ü',
+};
+
 function decodeHtmlText(str) {
   return String(str || '')
     .replace(/<[^>]+>/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&nbsp;/g, ' ')
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&([a-zA-Z]+);/g, (full, name) => {
+      const lower = name.toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(NAMED_HTML_ENTITIES, lower)) {
+        const ch = NAMED_HTML_ENTITIES[lower];
+        return name[0] === name[0].toUpperCase() && name[0] !== name[0].toLowerCase()
+          ? ch.toUpperCase()
+          : ch;
+      }
+      return full;
+    })
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-function parseBrDecimal(raw) {
+export function parseBrDecimal(raw) {
   if (typeof raw === 'number') {
     return Number.isFinite(raw) ? raw : null;
   }
-  const s = String(raw || '').replace(/[^\d.,]/g, '').trim();
+  const stripped = decodeHtmlText(raw);
+  if (!stripped) return null;
+  const tokens = stripped.match(/\d[\d.,]*/g);
+  if (!tokens || tokens.length === 0) return null;
+  const s = tokens[tokens.length - 1].replace(/[.,]+$/g, '').trim();
   if (!s) return null;
-  const normalized = s.includes(',') && s.includes('.')
-    ? s.replace(/\./g, '').replace(',', '.')
-    : s.includes(',')
-      ? s.replace(',', '.')
-      : s;
+
+  let normalized = s;
+  if (s.includes(',') && s.includes('.')) {
+    if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
+      normalized = s.replace(/\./g, '').replace(',', '.');
+    } else {
+      normalized = s.replace(/,/g, '');
+    }
+  } else if (s.includes(',')) {
+    normalized = s.replace(',', '.');
+  } else if (/^\d{1,3}(?:\.\d{3})+$/.test(s)) {
+    normalized = s.replace(/\./g, '');
+  }
+
   const num = Number(normalized);
   return Number.isFinite(num) ? num : null;
 }
@@ -293,56 +348,81 @@ export function parseSefazNfceHtml(html) {
   const text = String(html || '');
   if (!text) return { ok: false, blocked: false };
 
-  const hasCaptcha = /(?:g-recaptcha|hcaptcha|cf-turnstile|recaptcha\/api|validar\s+captcha|antirobo|NFCEC_anti_robo)/i.test(text);
+  const hasCaptcha = /(?:g-recaptcha|hcaptcha|cf-turnstile|recaptcha\/api|validar\s+captcha|antirobo|NFCEC_anti_robo|txt_cod_antirobo|img_captcha|c(?:o|ó|&oacute;|\uFFFD)digo\s+impresso\s+ao\s+lado)/i.test(text);
   const hasContent =
     text.includes('tabResult') ||
     text.includes('txtTopo') ||
     text.includes('totalNumb') ||
     text.includes('NFCDetalhe_Item') ||
     text.includes('NFCCabecalho') ||
-    text.includes('fixo-prod-serv-descricao');
+    text.includes('fixo-prod-serv-descricao') ||
+    text.includes('linhaShade') ||
+    /Valor\s+Total\s+da\s+(?:NFe|NFC-?e|Nota\s+Fiscal)/i.test(text);
+
   if (hasCaptcha && !hasContent) {
     return { ok: false, blocked: true, reason: 'CAPTCHA exigido pelo portal SEFAZ' };
+  }
+
+  if (!hasContent) {
+    const infoSpan = text.match(/<span[^>]*id=["']lblInformacao["'][^>]*>([\s\S]*?)<\/span>/i);
+    if (infoSpan) {
+      const msg = decodeHtmlText(infoSpan[1]);
+      if (msg) {
+        return { ok: false, blocked: false, sefazError: msg };
+      }
+    }
+    const errMatch =
+      text.match(/\[QRCode[^\]]*\][^<]{3,140}/i) ||
+      text.match(/Hash\s+QR\s*Code\s+inv[aá\uFFFD]lido[^<]{0,60}/i) ||
+      text.match(/Par[aâ\uFFFD]metros\s+essenciais\s+ausentes[^<]{0,60}/i) ||
+      text.match(/NFC-?e\s+n[aã\uFFFD]o\s+encontrada[^<]{0,60}/i);
+    if (errMatch) {
+      return { ok: false, blocked: false, sefazError: decodeHtmlText(errMatch[0]) };
+    }
   }
 
   // 1) Estabelecimento
   const storeMatch =
     text.match(/<div[^>]*id=["']u20["'][^>]*>([\s\S]*?)<\/div>/i) ||
     text.match(/<div[^>]*class=["'][^"']*txtTopo[^"']*["'][^>]*>([\s\S]*?)<\/div>/i) ||
-    text.match(/class=["'][^"']*NFCCabecalho_Titulo[^"']*["'][^>]*>([\s\S]*?)<\/(?:td|div|span)>/i) ||
-    text.match(/<label>\s*Nome\s*\/\s*Raz[aã]o\s*Social\s*<\/label>\s*<span[^>]*class=["']linha["'][^>]*>([\s\S]*?)<\/span>/i);
+    text.match(/class=["'][^"']*NFCCabecalho_Titulo[^"']*["'][^>]*>([\s\S]*?)<\/(?:td|div|span|b|strong)>/i) ||
+    text.match(/<label>\s*Nome\s*\/\s*Raz.{1,3}o\s*Social\s*<\/label>\s*<span[^>]*class=["'][^"']*(?:linha|multiline)[^"']*["'][^>]*>([\s\S]*?)<\/span>/i) ||
+    text.match(/<label>\s*Nome\s+Fantasia\s*<\/label>\s*<span[^>]*>([\s\S]*?)<\/span>/i);
   const storeName = storeMatch ? decodeHtmlText(storeMatch[1]) : null;
 
   const cnpjMatch =
     text.match(/CNPJ\s*:?\s*([\d./-]{14,18})/i) ||
-    text.match(/<label>\s*CNPJ\s*<\/label>\s*<span[^>]*class=["']linha["'][^>]*>([\d./-]{14,18})<\/span>/i);
+    text.match(/<label>\s*CNPJ\s*<\/label>\s*<span[^>]*class=["'][^"']*linha[^"']*["'][^>]*>([\d./-]{14,18})<\/span>/i);
   const cnpj = cnpjMatch ? cnpjMatch[1].replace(/\D/g, '') : null;
 
   const dateMatch =
-    text.match(/Emiss[aã]o:\s*[\s\S]{0,80}?(\d{2}\/\d{2}\/\d{4})\s+(?:[àa]s\s+)?(\d{2}:\d{2}(?::\d{2})?)/i) ||
-    text.match(/Data\s+de\s+Emiss[aã]o[\s\S]{0,120}?(\d{2}\/\d{2}\/\d{4})(?:\s+[àa]s\s+|\s+|<[^>]+>)*(\d{2}:\d{2}(?::\d{2})?)?/i) ||
+    text.match(/<strong>\s*Emiss.{1,3}o:\s*<\/strong>\s*[\s\S]{0,80}?(\d{2}\/\d{2}\/\d{4})\s+(?:[àa\uFFFD]s\s+)?(\d{2}:\d{2}(?::\d{2})?)/i) ||
+    text.match(/Emiss.{1,3}o:\s*[\s\S]{0,80}?(\d{2}\/\d{2}\/\d{4})\s+(?:[àa\uFFFD]s\s+)?(\d{2}:\d{2}(?::\d{2})?)/i) ||
+    text.match(/Data\s+de\s+Emiss.{1,3}o[\s\S]{0,120}?(\d{2}\/\d{2}\/\d{4})(?:\s+[àa\uFFFD]s\s+|\s+|<[^>]+>)*(\d{2}:\d{2}(?::\d{2})?)?/i) ||
     text.match(/(\d{2}\/\d{2}\/\d{4})\s+(\d{2}:\d{2}:\d{2})/);
   const issueDate = dateMatch ? dateMatch[1] : null;
   const issueTime = dateMatch && dateMatch[2] ? dateMatch[2] : null;
 
   // 2) Valor total e descontos
   const totalPayMatch =
-    text.match(/Valor\s+a\s+pagar[\s\S]{0,220}?totalNumb[^>]*>([\d.,]+)<\/span>/i) ||
-    text.match(/totalNumb\s+txtMax[^>]*>([\d.,]+)<\/span>/i) ||
-    text.match(/Valor\s+total\s+R\$:[\s\S]{0,180}?totalNumb[^>]*>([\d.,]+)<\/span>/i) ||
-    text.match(/Valor\s+Total\s+da\s+Nota\s+Fiscal[\s\S]{0,160}?<span[^>]*class=["']linha["'][^>]*>([\d.,]+)<\/span>/i) ||
-    text.match(/Valor\s+(?:a\s+pagar|Total)\s*R?\$?:?\s*<\/(?:td|th|label|span|strong)>[\s\S]{0,120}?>\s*R?\$?\s*([\d.,]+)\s*</i);
+    text.match(/Valor\s+a\s+pagar[\s\S]{0,240}?totalNumb[^>]*>([\s\S]*?)<\/span>/i) ||
+    text.match(/class=["'][^"']*totalNumb[^"']*txtMax[^"']*["'][^>]*>([\s\S]*?)<\/span>/i) ||
+    text.match(/Valor\s+Total\s+da\s+(?:NFe|NFC-?e|Nota\s+Fiscal)[\s\S]{0,180}?<span[^>]*>([\s\S]*?)<\/span>/i) ||
+    text.match(/Valor\s+a\s+pagar\s*R?\$?:?[\s\S]{0,140}?<(?:td|span|b|strong|div)[^>]*>\s*R?\$?\s*([\d.,]+)\s*<\//i) ||
+    text.match(/Valor\s+total\s*R?\$?:?[\s\S]{0,180}?totalNumb[^>]*>([\s\S]*?)<\/span>/i) ||
+    text.match(/Valor\s+(?:a\s+pagar|Total)\s*R?\$?:?\s*<\/(?:td|th|label|span|strong|b)>[\s\S]{0,140}?>\s*R?\$?\s*([\d.,]+)\s*</i) ||
+    text.match(/Valor\s+Total\s+dos\s+Produtos[\s\S]{0,180}?<span[^>]*>([\s\S]*?)<\/span>/i);
   let totalValue = totalPayMatch ? parseBrDecimal(totalPayMatch[1]) : null;
 
   const discMatch =
-    text.match(/Descontos[\s\S]{0,180}?totalNumb[^>]*>([\d.,]+)<\/span>/i) ||
-    text.match(/Valor\s+Total\s+dos\s+Descontos[\s\S]{0,160}?<span[^>]*class=["']linha["'][^>]*>([\d.,]+)<\/span>/i) ||
-    text.match(/Descontos\s*R?\$?:?\s*<\/(?:td|th|label|span|strong)>[\s\S]{0,100}?>\s*R?\$?\s*([\d.,]+)\s*</i);
+    text.match(/Descontos[\s\S]{0,180}?totalNumb[^>]*>([\s\S]*?)<\/span>/i) ||
+    text.match(/Valor\s+Total\s+dos\s+Descontos[\s\S]{0,180}?<span[^>]*class=["'][^"']*linha[^"']*["'][^>]*>([\s\S]*?)<\/span>/i) ||
+    text.match(/Descontos\s*R?\$?:?\s*<\/(?:td|th|label|span|strong|b)>[\s\S]{0,100}?>\s*R?\$?\s*([\d.,]+)\s*</i);
   const discountValue = discMatch ? (parseBrDecimal(discMatch[1]) ?? 0) : 0;
 
   const payMatch =
     text.match(/Forma\s+de\s+pagamento[\s\S]{0,420}?<label[^>]*class=["'][^"']*tx[^"']*["'][^>]*>([\s\S]*?)<\/label>/i) ||
-    text.match(/Dinheiro|Pix|Cart[aã]o\s+de\s+Cr[eé]dito|Cart[aã]o\s+de\s+D[eé]bito|Vale\s+Alimenta[cç][aã]o/i);
+    text.match(/Dinheiro|Pix|Cart[aã\uFFFD]o\s+de\s+Cr[eé\uFFFD]dito|Cart[aã\uFFFD]o\s+de\s+D[eé\uFFFD]bito|Vale\s+Alimenta[cç\uFFFD][aã\uFFFD]o/i);
   const paymentRaw = payMatch ? decodeHtmlText(payMatch[1] || payMatch[0]) : null;
   const paymentMethod = paymentRaw ? normalizePaymentMethod(paymentRaw) : null;
 
@@ -352,13 +432,11 @@ export function parseSefazNfceHtml(html) {
 
   const items = [];
 
-  // Layout A: Mobile XSLT (tr id="Item + N")
-  const rowRegex = /<tr[^>]*id=["']Item[\s+]*\d+["'][^>]*>([\s\S]*?)<\/tr>/gi;
-  let m;
-  while ((m = rowRegex.exec(text)) !== null) {
-    const rowHtml = m[1];
-    const nameM = rowHtml.match(/class=["'][^"']*txtTit[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
-    if (!nameM) continue;
+  const parseMobileRow = (rowHtml) => {
+    const nameM = rowHtml.match(/class=["'][^"']*txtTit2?[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
+    if (!nameM) return null;
+    const name = decodeHtmlText(nameM[1]);
+    if (!name) return null;
     const codeM = rowHtml.match(/class=["'][^"']*RCod[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
     const qtyM = rowHtml.match(/class=["'][^"']*Rqtd[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
     const unitM = rowHtml.match(/class=["'][^"']*RUN[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
@@ -366,53 +444,89 @@ export function parseSefazNfceHtml(html) {
     const totalItemM = rowHtml.match(/class=["'][^"']*valor[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
 
     const codeClean = codeM
-      ? decodeHtmlText(codeM[1]).replace(/c[oó]d(?:igo)?\s*:?/gi, '').replace(/[()]/g, '').trim()
+      ? decodeHtmlText(codeM[1]).replace(/c(?:o|ó|&oacute;|\uFFFD)d(?:igo)?\s*:?/gi, '').replace(/[()]/g, '').trim()
       : '';
     const qty = qtyM ? (parseBrDecimal(qtyM[1]) ?? 1) : 1;
-    const unit = unitM
-      ? decodeHtmlText(unitM[1]).replace(/UN\s*:?/gi, '').trim() || 'UN'
-      : 'UN';
+    const unitRaw = unitM ? decodeHtmlText(unitM[1]).replace(/^UN\s*:?\s*/i, '').trim() : '';
+    const unit = unitRaw || 'UN';
     const unitPrice = unitPriceM ? (parseBrDecimal(unitPriceM[1]) ?? 0) : 0;
     const totalItem = totalItemM
       ? (parseBrDecimal(totalItemM[1]) ?? Number((qty * unitPrice).toFixed(2)))
       : Number((qty * unitPrice).toFixed(2));
 
-    items.push({
-      name: decodeHtmlText(nameM[1]),
+    return {
+      name,
       code: codeClean,
       qty,
       unit,
       unitPrice: unitPrice > 0 ? unitPrice : qty > 0 ? Number((totalItem / qty).toFixed(2)) : totalItem,
       total: totalItem,
-    });
+    };
+  };
+
+  // Layout A: Mobile XSLT (tr id="Item + N")
+  const rowRegex = /<tr[^>]*id=["']Item[\s+]*\d+["'][^>]*>([\s\S]*?)<\/tr>/gi;
+  let m;
+  while ((m = rowRegex.exec(text)) !== null) {
+    const parsedItem = parseMobileRow(m[1]);
+    if (parsedItem) items.push(parsedItem);
   }
 
-  // Layout B: ProdutosServicos.xsl (Abas NFe/NFCe: <table class="toggle">)
+  // Fallback Layout A: qualquer <tr> dentro de <table id="tabResult"> contendo txtTit
+  if (items.length === 0) {
+    const tabResultM = text.match(/<table[^>]*id=["']tabResult["'][^>]*>([\s\S]*?)<\/table>/i);
+    if (tabResultM) {
+      const trs = tabResultM[1].matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi);
+      for (const tr of trs) {
+        if (!/txtTit/i.test(tr[1])) continue;
+        const parsedItem = parseMobileRow(tr[1]);
+        if (parsedItem) items.push(parsedItem);
+      }
+    }
+  }
+
+  // Layout B: ProdutosServicos.xsl (Abas NFe/NFCe: <table class="toggle"> + <table class="toggable">)
   if (items.length === 0 && text.includes('fixo-prod-serv-descricao')) {
     const abasRegex =
-      /<table[^>]*class=["']toggle["'][^>]*>([\s\S]*?)<\/table>(?:\s*<div[^>]*id=["']table-\d+["'][\s\S]*?<\/div>)?/gi;
+      /<table[^>]*class=["'][^"']*toggle[^"']*["'][^>]*>([\s\S]*?)<\/table>(?:\s*<table[^>]*class=["'][^"']*toggable[^"']*["'][^>]*>([\s\S]*?)<\/table>|\s*<div[^>]*id=["']table-\d+["'][\s\S]*?<\/div>)?/gi;
     while ((m = abasRegex.exec(text)) !== null) {
       const block = m[1];
+      const detailBlock = m[2] || '';
       const descM = block.match(/fixo-prod-serv-descricao[\s\S]*?<span[^>]*>([\s\S]*?)<\/span>/i);
       if (!descM) continue;
       const qM = block.match(/fixo-prod-serv-qtd[\s\S]*?<span[^>]*>([\s\S]*?)<\/span>/i);
       const uM = block.match(/fixo-prod-serv-uc[\s\S]*?<span[^>]*>([\s\S]*?)<\/span>/i);
       const vM = block.match(/fixo-prod-serv-vb[\s\S]*?<span[^>]*>([\s\S]*?)<\/span>/i);
+
+      const eanM = detailBlock.match(/C.{1,3}digo\s+EAN\s+Comercial\s*<\/label>\s*<span[^>]*>([\s\S]*?)<\/span>/i);
+      const cProdM = detailBlock.match(/C.{1,3}digo\s+do\s+Produto\s*<\/label>\s*<span[^>]*>([\s\S]*?)<\/span>/i);
+      const vUnM = detailBlock.match(/Valor\s+unit.{1,3}rio\s+de\s+comercializa.{1,4}o\s*<\/label>\s*<span[^>]*>([\s\S]*?)<\/span>/i);
+
+      const eanRaw = eanM ? decodeHtmlText(eanM[1]).trim() : '';
+      const cProdRaw = cProdM ? decodeHtmlText(cProdM[1]).trim() : '';
+      const code = eanRaw && !/^sem\s*gtin$/i.test(eanRaw) ? eanRaw : cProdRaw;
+
       const qty = qM ? (parseBrDecimal(qM[1]) ?? 1) : 1;
       const totalItem = vM ? (parseBrDecimal(vM[1]) ?? 0) : 0;
+      const unitPriceParsed = vUnM ? parseBrDecimal(vUnM[1]) : null;
       const unit = uM ? decodeHtmlText(uM[1]) || 'UN' : 'UN';
       items.push({
         name: decodeHtmlText(descM[1]),
-        code: '',
+        code,
         qty,
         unit,
-        unitPrice: qty > 0 ? Number((totalItem / qty).toFixed(2)) : totalItem,
+        unitPrice:
+          unitPriceParsed !== null && unitPriceParsed > 0
+            ? unitPriceParsed
+            : qty > 0
+              ? Number((totalItem / qty).toFixed(2))
+              : totalItem,
         total: totalItem,
       });
     }
   }
 
-  // Layout C: Tabela DANFE Desktop (.NFCDetalhe_Item)
+  // Layout C: Tabela DANFE Desktop (sefaz_nfce.css / .NFCDetalhe_Item*)
   if (items.length === 0 && text.includes('NFCDetalhe_Item')) {
     const trRegex = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
     while ((m = trRegex.exec(text)) !== null) {
@@ -421,24 +535,43 @@ export function parseSefazNfceHtml(html) {
       const tds = Array.from(rowHtml.matchAll(/<td[^>]*class=["'][^"']*NFCDetalhe_Item[^"']*["'][^>]*>([\s\S]*?)<\/td>/gi))
         .map((x) => decodeHtmlText(x[1]))
         .filter((x) => x.length > 0);
-      if (tds.length >= 4) {
-        const hasLetters = tds.find((c) => /[A-Za-zÀ-ÿ]{3,}/.test(c) && !/^(UN|KG|PC|CX|LT|L|G|ML)$/i.test(c));
-        const unitCell = tds.find((c) => /^(UN|KG|PC|CX|LT|L|G|ML)$/i.test(c)) || 'UN';
-        const nums = tds.filter((c) => /^[\d.,]+$/.test(c)).map(parseBrDecimal).filter((n) => n !== null);
-        if (hasLetters && nums.length >= 1) {
-          const codeCell = tds.find((c) => /^\d{6,14}$/.test(c)) || '';
-          const totalItem = nums[nums.length - 1] || 0;
-          const unitPrice = nums.length >= 2 ? nums[nums.length - 2] : totalItem;
-          const qty = nums.length >= 3 ? nums[nums.length - 3] || 1 : 1;
-          items.push({
-            name: hasLetters,
-            code: codeCell,
-            qty,
-            unit: unitCell,
-            unitPrice: unitPrice > 0 ? unitPrice : totalItem,
-            total: totalItem,
-          });
+      if (tds.length < 4) continue;
+
+      const isHeaderRow = tds.some((c) => /^(?:c[oó\uFFFD]d(?:igo)?|descri[cç\uFFFD][aã\uFFFD]o|qtde?\.?|vl\.?\s*unit\.?|vl\.?\s*total)/i.test(c));
+      if (isHeaderRow) continue;
+
+      const nameCell = tds.find((c) => /[A-Za-zÀ-ÿ]{3,}/.test(c) && !/^(UN|KG|PC|CX|LT|L|G|ML|R\$)$/i.test(c) && !/^R\$\s*[\d.,]+$/i.test(c));
+      if (!nameCell) continue;
+
+      const unitCell = tds.find((c) => /^(UN|KG|PC|CX|LT|L|G|ML)$/i.test(c)) || 'UN';
+      let codeCell = '';
+      const numericCells = [];
+
+      for (let i = 0; i < tds.length; i++) {
+        const cell = tds[i];
+        if (cell === nameCell || cell === unitCell) continue;
+        if (!codeCell && tds.length >= 5 && /^\d{4,14}$/.test(cell) && i <= 1) {
+          codeCell = cell;
+          continue;
         }
+        if (/^(?:R\$\s*)?\d[\d.,]*$/i.test(cell)) {
+          const val = parseBrDecimal(cell);
+          if (val !== null) numericCells.push(val);
+        }
+      }
+
+      if (numericCells.length >= 1) {
+        const totalItem = numericCells[numericCells.length - 1] || 0;
+        const unitPrice = numericCells.length >= 2 ? numericCells[numericCells.length - 2] : totalItem;
+        const qty = numericCells.length >= 3 ? numericCells[numericCells.length - 3] || 1 : 1;
+        items.push({
+          name: nameCell,
+          code: codeCell,
+          qty,
+          unit: unitCell,
+          unitPrice: unitPrice > 0 ? unitPrice : qty > 0 ? Number((totalItem / qty).toFixed(2)) : totalItem,
+          total: totalItem,
+        });
       }
     }
   }
@@ -473,23 +606,166 @@ export function parseSefazNfceHtml(html) {
   };
 }
 
-async function fetchWithTimeout(url, timeoutMs = 7000, accept = 'application/json') {
+const UF_NFCE_PORTAL_MAP = {
+  BA: 'http://nfe.sefaz.ba.gov.br/servicos/nfce/Modulos/Geral/NFCEC_consulta_chave_acesso.aspx',
+  SP: 'https://www.nfce.fazenda.sp.gov.br/NFCeConsultaPublica/Paginas/ConsultaPublica.aspx',
+  RJ: 'https://consultadfe.fazenda.rj.gov.br/consultaDFe/paginas/consultaChaveAcesso.faces',
+  RS: 'https://www.sefaz.rs.gov.br/NFCE/NFCE-COM.aspx',
+  MG: 'https://portalsped.fazenda.mg.gov.br/portalnfce',
+  PR: 'http://www.fazenda.pr.gov.br/nfce/consulta',
+  SC: 'https://sat.sef.sc.gov.br/nfce/consulta',
+  PE: 'https://nfce.sefaz.pe.gov.br/nfce/consulta',
+  CE: 'https://consultapublica.sefaz.ce.gov.br/nfce/consultar',
+  SE: 'http://www.nfce.se.gov.br/portal/portalNoticias.jsp',
+  GO: 'https://nfeweb.sefaz.go.gov.br/nfeweb/sites/nfce/danfeNFCe',
+  DF: 'https://www.fazenda.df.gov.br/nfce/consulta',
+  ES: 'https://app.sefaz.es.gov.br/ConsultaNFCe',
+  MT: 'https://www.sefaz.mt.gov.br/nfce/consultanfce',
+  MS: 'https://www.dfe.ms.gov.br/nfce/consulta',
+  AM: 'https://sistemas.sefaz.am.gov.br/nfceweb/formConsulta.do',
+  PA: 'https://appnfc.sefa.pa.gov.br/portal/view/consultas/nfce/consultanfce.seam',
+  MA: 'https://www.nfce.sefaz.ma.gov.br/portal/consultaNFe.do?method=preFilterCupom',
+  RN: 'https://nfce.set.rn.gov.br/consultarNFCe.aspx',
+  PB: 'https://www.sefaz.pb.gov.br/nfce',
+  AL: 'https://nfce.sefaz.al.gov.br/consultaNFCe.htm',
+};
+
+const NFE_NATIONAL_PORTAL_URL =
+  'https://www.nfe.fazenda.gov.br/portal/consultaRecaptcha.aspx?tipoConsulta=resumo&tipoConteudo=7PhJ+gAVw2g=';
+
+function rewriteSefazBaHttpsToHttp(url) {
+  const s = String(url || '').trim();
+  if (!s) return s;
+  if (/^https:\/\/(?:h?nfe\.sefaz\.ba\.gov\.br)/i.test(s)) {
+    return s.replace(/^https:\/\//i, 'http://');
+  }
+  if (/^https?:\/\/www\.sefaz\.ba\.gov\.br/i.test(s) && /[?&]p=/i.test(s)) {
+    const rawP = getQueryParam(s, 'p');
+    if (rawP) {
+      return `http://nfe.sefaz.ba.gov.br/servicos/nfce/qrcode.aspx?p=${encodeURIComponent(rawP)}`;
+    }
+  }
+  return s;
+}
+
+export function buildSefazLookupUrl(accessKey = '', qrUrl = '', state = '') {
+  const cleanQr = String(qrUrl || '').trim();
+  if (cleanQr) {
+    return rewriteSefazBaHttpsToHttp(cleanQr);
+  }
+  const cleanKey = String(accessKey || '').replace(/\D/g, '');
+  if (cleanKey.length === 44) {
+    const ufCode = cleanKey.slice(0, 2);
+    const modelCode = cleanKey.slice(20, 22);
+    if (modelCode === '55') {
+      return NFE_NATIONAL_PORTAL_URL;
+    }
+    if (ufCode === '29') {
+      return UF_NFCE_PORTAL_MAP.BA;
+    }
+    const uf = UF_CODE_MAP[ufCode] || String(state || '').toUpperCase();
+    if (uf && UF_NFCE_PORTAL_MAP[uf]) {
+      return UF_NFCE_PORTAL_MAP[uf];
+    }
+  }
+  const ufFallback = String(state || '').toUpperCase();
+  if (ufFallback === 'BA') {
+    return UF_NFCE_PORTAL_MAP.BA;
+  }
+  if (ufFallback && UF_NFCE_PORTAL_MAP[ufFallback]) {
+    return UF_NFCE_PORTAL_MAP[ufFallback];
+  }
+  return NFE_NATIONAL_PORTAL_URL;
+}
+
+function captureSetCookies(resp, cookieJar) {
+  if (!cookieJar || !resp?.headers) return;
+  const rawList = [];
+  if (typeof resp.headers.getSetCookie === 'function') {
+    rawList.push(...resp.headers.getSetCookie());
+  } else {
+    const single = resp.headers.get('set-cookie');
+    if (single) {
+      rawList.push(...String(single).split(/,(?=\s*[^;=,\s]+=[^;,]*)/));
+    }
+  }
+  for (const cookieStr of rawList) {
+    const pair = String(cookieStr || '').split(';')[0]?.trim();
+    if (!pair) continue;
+    const eqIdx = pair.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const name = pair.slice(0, eqIdx).trim();
+    const value = pair.slice(eqIdx + 1).trim();
+    if (name) cookieJar.set(name, value);
+  }
+}
+
+function buildCookieHeader(cookieJar) {
+  if (!cookieJar || cookieJar.size === 0) return '';
+  return Array.from(cookieJar.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
+async function readResponseTextWithCharset(resp) {
+  const ct = String(resp?.headers?.get?.('content-type') || '').toLowerCase();
+  if ((ct.includes('iso-8859-1') || ct.includes('windows-1252') || ct.includes('latin1')) && typeof resp.arrayBuffer === 'function') {
+    try {
+      const buf = await resp.arrayBuffer();
+      if (typeof TextDecoder !== 'undefined') {
+        const enc = ct.includes('windows-1252') ? 'windows-1252' : 'iso-8859-1';
+        return new TextDecoder(enc).decode(buf);
+      }
+      const bytes = new Uint8Array(buf);
+      let out = '';
+      for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+      return out;
+    } catch (e) {
+      // fallback para resp.text()
+    }
+  }
+  return resp.text();
+}
+
+async function fetchWithTimeout(url, timeoutMs = 7000, accept = 'application/json', cookieJar = null) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const resp = await fetch(url, {
-      method: 'GET',
-      credentials: 'include',
-      redirect: 'follow',
-      signal: controller.signal,
-      headers: {
+    let currentUrl = url;
+    for (let hop = 0; hop <= 6; hop++) {
+      const headers = {
         Accept: accept,
         'Accept-Language': 'pt-BR,pt;q=0.9',
         'User-Agent': 'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36',
-      },
-    });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    return { text: await resp.text(), finalUrl: resp.url || url };
+      };
+      const cookieHeader = buildCookieHeader(cookieJar);
+      if (cookieHeader) {
+        headers.Cookie = cookieHeader;
+      }
+
+      const resp = await fetch(currentUrl, {
+        method: 'GET',
+        credentials: 'include',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers,
+      });
+
+      captureSetCookies(resp, cookieJar);
+
+      const isRedirect = resp.status >= 300 && resp.status < 400;
+      const location = resp.headers?.get?.('location');
+      if (isRedirect && location && hop < 6) {
+        const nextRaw = resolveRelativeUrl(currentUrl, location);
+        if (!nextRaw) break;
+        currentUrl = rewriteSefazBaHttpsToHttp(nextRaw);
+        continue;
+      }
+
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      return { text: await readResponseTextWithCharset(resp), finalUrl: resp.url || currentUrl };
+    }
+    throw new Error('Excesso de redirecionamentos HTTP');
   } finally {
     clearTimeout(timer);
   }
@@ -510,6 +786,10 @@ function buildSefazUrlCandidates(qrUrl) {
   const raw = String(qrUrl || '').trim();
   if (!raw) return [];
   const list = [];
+  const rewritten = rewriteSefazBaHttpsToHttp(raw);
+  if (rewritten && rewritten !== raw) {
+    list.push(rewritten);
+  }
   if (/^https:\/\/(?:h?nfe\.sefaz\.ba\.gov\.br)/i.test(raw)) {
     list.push(raw.replace(/^https:\/\//i, 'http://'));
   }
@@ -517,46 +797,80 @@ function buildSefazUrlCandidates(qrUrl) {
   return Array.from(new Set(list));
 }
 
+function extractClientRedirectUrls(html, baseUrl) {
+  const found = [];
+  const metaMatches = html.matchAll(/<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^"']*url=([^"';\s]+)/gi);
+  for (const mm of metaMatches) {
+    const abs = resolveRelativeUrl(baseUrl, mm[1]);
+    if (abs) found.push(rewriteSefazBaHttpsToHttp(abs));
+  }
+  const jsLocMatches = html.matchAll(/(?:window\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']/gi);
+  for (const jm of jsLocMatches) {
+    const candidate = jm[1].trim();
+    if (!candidate || candidate.startsWith('#') || candidate.toLowerCase().startsWith('javascript:')) continue;
+    const abs = resolveRelativeUrl(baseUrl, candidate);
+    if (abs) found.push(rewriteSefazBaHttpsToHttp(abs));
+  }
+  return Array.from(new Set(found));
+}
+
 async function fetchSefazDocumentCascade(qrUrl) {
   const candidates = buildSefazUrlCandidates(qrUrl);
   let bestParsed = null;
   let sawBlocked = false;
+  let lastSefazError = null;
 
   for (const url of candidates) {
+    const cookieJar = new Map();
     try {
       const { text: html, finalUrl } = await fetchWithTimeout(
         url,
-        7500,
-        'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+        8500,
+        'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        cookieJar
       );
       const parsed = parseSefazNfceHtml(html);
       if (parsed.blocked) sawBlocked = true;
+      if (parsed.sefazError) lastSefazError = parsed.sefazError;
       if (parsed.ok) {
         bestParsed = parsed;
       }
 
-      // Se a página inicial retornou iframe ou links para DANFE / Abas sem itens ainda, consulta na mesma sessão
+      // Se a página inicial retornou redirect JS/meta, iframe ou tela intermediária sem itens ainda, consulta na mesma sessão (cookieJar)
       if (!bestParsed || !bestParsed.items?.length || !(bestParsed.totalValue > 0)) {
         const subUrls = new Set();
+        for (const rUrl of extractClientRedirectUrls(html, finalUrl)) {
+          subUrls.add(rUrl);
+        }
         const iframeMatches = html.matchAll(/<iframe[^>]+src=["']([^"']+)["']/gi);
         for (const im of iframeMatches) {
           const abs = resolveRelativeUrl(finalUrl, im[1]);
-          if (abs) subUrls.add(abs);
+          if (abs) subUrls.add(rewriteSefazBaHttpsToHttp(abs));
         }
-        if (/sefaz\.ba\.gov\.br/i.test(finalUrl)) {
+        if (/sefaz\.ba\.gov\.br/i.test(finalUrl) && !parsed.sefazError && !parsed.blocked) {
           subUrls.add('http://nfe.sefaz.ba.gov.br/servicos/nfce/Modulos/Geral/NFCEC_consulta_danfe.aspx');
           subUrls.add('http://nfe.sefaz.ba.gov.br/servicos/nfce/Modulos/Geral/NFCEC_consulta_abas.aspx');
         }
         for (const sub of subUrls) {
           try {
-            const subRes = await fetchWithTimeout(sub, 5500, 'text/html,application/xhtml+xml');
+            const subRes = await fetchWithTimeout(
+              sub,
+              6500,
+              'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+              cookieJar
+            );
             const subParsed = parseSefazNfceHtml(subRes.text);
+            if (subParsed.blocked) sawBlocked = true;
+            if (subParsed.sefazError && !lastSefazError) lastSefazError = subParsed.sefazError;
             if (subParsed.ok && (subParsed.items?.length > (bestParsed?.items?.length || 0) || (subParsed.totalValue > 0 && !(bestParsed?.totalValue > 0)))) {
               bestParsed = {
                 ...(bestParsed || {}),
                 ...subParsed,
                 storeName: subParsed.storeName || bestParsed?.storeName,
                 cnpj: subParsed.cnpj || bestParsed?.cnpj,
+                issueDate: subParsed.issueDate || bestParsed?.issueDate,
+                issueTime: subParsed.issueTime || bestParsed?.issueTime,
+                paymentMethod: subParsed.paymentMethod || bestParsed?.paymentMethod,
                 items: subParsed.items?.length ? subParsed.items : bestParsed?.items || [],
                 totalValue: subParsed.totalValue ?? bestParsed?.totalValue ?? null,
               };
@@ -568,7 +882,7 @@ async function fetchSefazDocumentCascade(qrUrl) {
       }
 
       if (bestParsed?.ok && bestParsed.items?.length > 0 && bestParsed.totalValue > 0) {
-        return { parsed: bestParsed, status: 'sefaz_ok' };
+        return { parsed: bestParsed, status: 'sefaz_ok', sefazError: null };
       }
     } catch (e) {
       // tenta próximo candidato
@@ -576,9 +890,12 @@ async function fetchSefazDocumentCascade(qrUrl) {
   }
 
   if (bestParsed?.ok) {
-    return { parsed: bestParsed, status: 'sefaz_ok' };
+    return { parsed: bestParsed, status: 'sefaz_ok', sefazError: null };
   }
-  return { parsed: null, status: sawBlocked ? 'sefaz_captcha' : 'sefaz_offline' };
+  if (lastSefazError) {
+    return { parsed: null, status: 'sefaz_error', sefazError: lastSefazError };
+  }
+  return { parsed: null, status: sawBlocked ? 'sefaz_captcha' : 'sefaz_offline', sefazError: null };
 }
 
 /**
@@ -623,145 +940,32 @@ function todayFormattedBR() {
 }
 
 /**
- * Enriquece os campos faltantes (itens e valor total) usando SEFAZ-BA Preço da Hora (NFC-e recentes do CNPJ/rede)
- * e cotações locais do mercado quando a leitura foi feita apenas pelo código de barras 44 dígitos ou SEFAZ retornou CAPTCHA.
+ * Normaliza os metadados básicos da nota fiscal sem inventar itens ou valores fictícios.
+ * Quando já existem itens reais extraídos da SEFAZ e o valor total está zerado, soma apenas os itens reais.
  */
 export async function enrichInvoiceWithSefazAndCatalog(
   baseInvoice = {},
   userLocation = null,
   localState = null
 ) {
-  const cleanCnpj = String(baseInvoice.cnpj || '').replace(/\D/g, '');
   const groupId = baseInvoice.groupId && baseInvoice.groupId !== 'outras'
     ? baseInvoice.groupId
     : inferStoreGroupId(baseInvoice.storeName || '');
-  const existingItems = Array.isArray(baseInvoice.items) ? baseInvoice.items : [];
-  let items = [...existingItems];
+  const items = Array.isArray(baseInvoice.items) ? [...baseInvoice.items] : [];
   let totalValue = Number(baseInvoice.totalValue) || 0;
-  let discountValue = Number(baseInvoice.discountValue) || 0;
+  const discountValue = Number(baseInvoice.discountValue) || 0;
   let subtotalValue = Number(baseInvoice.subtotalValue) || totalValue;
-  let notes = String(baseInvoice.notes || '').trim();
-  let enrichedFromStoreSefaz = false;
+  const notes = String(baseInvoice.notes || '').trim();
 
-  if (items.length === 0 || !(totalValue > 0)) {
-    const loc = {
-      city: baseInvoice.city || userLocation?.city || 'Salvador',
-      state: baseInvoice.state || userLocation?.state || 'BA',
-    };
-
-    const collectedOffers = [];
-    const searchTerms = ['arroz', 'cafe', 'feijao', 'leite'];
-    for (const term of searchTerms) {
-      try {
-        const res = await searchSefazBaPrecoDaHora({
-          query: term,
-          userLocation: loc,
-          radiusKm: 25,
-        });
-        if (res?.ok && Array.isArray(res.offers)) {
-          collectedOffers.push(...res.offers);
-          const hasStoreHit = res.offers.some(
-            (o) =>
-              (cleanCnpj && String(o.storeInfo?.cnpj || '').replace(/\D/g, '') === cleanCnpj) ||
-              (groupId !== 'outras' && o.groupId === groupId)
-          );
-          if (hasStoreHit && collectedOffers.length >= 6) break;
-        }
-      } catch (e) {
-        // segue offline se falhar
-      }
-    }
-
-    const cnpjMatches = cleanCnpj
-      ? collectedOffers.filter((o) => String(o.storeInfo?.cnpj || '').replace(/\D/g, '') === cleanCnpj)
-      : [];
-    const groupMatches =
-      groupId !== 'outras' ? collectedOffers.filter((o) => o.groupId === groupId) : [];
-
-    const bestOffers =
-      cnpjMatches.length > 0
-        ? cnpjMatches
-        : groupMatches.length > 0
-          ? groupMatches
-          : collectedOffers;
-
-    const seenNames = new Set();
-    const mappedItems = [];
-    for (const off of bestOffers) {
-      const pName = String(off.productName || '').trim();
-      const price = Number(off.price) || 0;
-      if (!pName || !(price > 0) || seenNames.has(pName)) continue;
-      seenNames.add(pName);
-      mappedItems.push({
-        name: pName,
-        code: off.ean || '',
-        qty: 1,
-        unit: String(off.unitAbbr || 'UN').toUpperCase(),
-        unitPrice: price,
-        total: Number(price.toFixed(2)),
-      });
-      if (mappedItems.length >= 5) break;
-    }
-
-    // Fallback para preços locais do mesmo supermercado no app caso dispositivo esteja offline
-    if (mappedItems.length === 0 && localState && Array.isArray(localState.prices)) {
-      const allStores = Array.isArray(localState.stores) ? localState.stores : [];
-      const matchedStoreIds = new Set(
-        allStores
-          .filter((s) => s.groupId === groupId || (groupId === 'outras' && !s.isOnline))
-          .map((s) => s.id)
-      );
-      const customMap = new Map((localState.customProducts || []).map((p) => [p.id, p]));
-      const invMap = new Map((localState.inventory || []).map((it) => [it.barcode, it]));
-      for (const pr of localState.prices) {
-        if (!matchedStoreIds.has(pr.storeId) || !(pr.value > 0)) continue;
-        const customP = customMap.get(pr.productId);
-        const desc = pr.productName || customP?.name || `Item ${baseInvoice.storeName || 'Mercado'}`;
-        if (seenNames.has(desc)) continue;
-        seenNames.add(desc);
-        const unitP = Number(pr.value);
-        mappedItems.push({
-          name: desc,
-          code: pr.barcode || customP?.barcode || '',
-          qty: 1,
-          unit: 'UN',
-          unitPrice: unitP,
-          total: Number(unitP.toFixed(2)),
-        });
-        if (mappedItems.length >= 4) break;
-      }
-      if (mappedItems.length === 0) {
-        for (const it of invMap.values()) {
-          if (!(Number(it.lowestSefazPrice || it.price) > 0)) continue;
-          const unitP = Number(it.lowestSefazPrice || it.price);
-          mappedItems.push({
-            name: it.name,
-            code: it.barcode || '',
-            qty: 1,
-            unit: 'UN',
-            unitPrice: unitP,
-            total: Number(unitP.toFixed(2)),
-          });
-          if (mappedItems.length >= 3) break;
-        }
-      }
-    }
-
-    if (items.length === 0 && mappedItems.length > 0) {
-      items = mappedItems;
-      enrichedFromStoreSefaz = true;
-    }
-
-    if (!(totalValue > 0) && items.length > 0) {
-      const sum = items.reduce((acc, it) => acc + (Number(it.total) || Number(it.qty) * Number(it.unitPrice) || 0), 0);
+  if (!(totalValue > 0) && items.length > 0) {
+    const sum = items.reduce(
+      (acc, it) => acc + (Number(it.total) || Number(it.qty) * Number(it.unitPrice) || 0),
+      0
+    );
+    if (sum > 0) {
       totalValue = Number(sum.toFixed(2));
       subtotalValue = Number((totalValue + discountValue).toFixed(2));
-      enrichedFromStoreSefaz = true;
     }
-  }
-
-  if (enrichedFromStoreSefaz && !notes) {
-    notes = 'Itens e valor pré-preenchidos pelas cotações SEFAZ-BA do estabelecimento (confira se desejar).';
   }
 
   const issueTime = baseInvoice.issueTime && String(baseInvoice.issueTime).trim()
@@ -771,6 +975,8 @@ export async function enrichInvoiceWithSefazAndCatalog(
   return {
     ...baseInvoice,
     groupId,
+    city: baseInvoice.city || userLocation?.city || '',
+    state: baseInvoice.state || userLocation?.state || '',
     model: baseInvoice.model || 'NFC-e',
     issueDate: baseInvoice.issueDate || todayFormattedBR(),
     issueTime,
@@ -788,9 +994,9 @@ export async function enrichInvoiceWithSefazAndCatalog(
 /**
  * Pipeline completo ao escanear um QR Code ou código de barras de nota fiscal:
  * 1) Decodifica chave 44 dígitos + dados embutidos
- * 2) Tenta ler HTML público da SEFAZ se houver QR URL (HTTP + HTTPS + subpáginas DANFE/Abas)
+ * 2) Tenta ler HTML público da SEFAZ se houver QR URL (HTTP + HTTPS + cookieJar + subpáginas DANFE/Abas)
  * 3) Completa nome da loja e cidade via BrasilAPI CNPJ quando necessário
- * 4) Preenche itens/total pendentes pelas ofertas SEFAZ-BA / catálogo local do estabelecimento
+ * 4) Normaliza metadados sem inventar itens/valores quando a SEFAZ exigir CAPTCHA ou falhar
  */
 export async function fetchAndEnrichInvoice(rawInput, userLocation = null, localState = null) {
   const decoded = parseInvoiceCodeInput(rawInput);
@@ -801,11 +1007,13 @@ export async function fetchAndEnrichInvoice(rawInput, userLocation = null, local
   const { accessKey, qrUrl, parsedKey } = decoded;
   let sefaz = null;
   let sourceStatus = 'offline_key';
+  let sefazError = null;
 
   if (qrUrl) {
     const cascade = await fetchSefazDocumentCascade(qrUrl);
     sefaz = cascade.parsed;
     sourceStatus = cascade.status;
+    sefazError = cascade.sefazError || null;
   }
 
   let cnpjInfo = null;
@@ -825,7 +1033,7 @@ export async function fetchAndEnrichInvoice(rawInput, userLocation = null, local
     number: parsedKey.number,
     series: parsedKey.series,
     storeName: resolvedStore,
-    cnpj: parsedKey.cnpjFormatted,
+    cnpj: sefaz?.cnpj ? formatCnpj(sefaz.cnpj) : parsedKey.cnpjFormatted,
     groupId,
     city: cnpjInfo?.city || userLocation?.city || '',
     state: parsedKey.state || cnpjInfo?.state || userLocation?.state || '',
@@ -839,18 +1047,23 @@ export async function fetchAndEnrichInvoice(rawInput, userLocation = null, local
     items: sefaz?.items || [],
     itemsCount: sefaz?.itemsCount ?? (sefaz?.items?.length || 0),
     qrUrl: qrUrl || '',
-    notes: '',
+    notes: sefazError ? `SEFAZ: ${sefazError}` : '',
     sourceStatus,
   };
 
-  if (!(invoice.totalValue > 0) || invoice.items.length === 0) {
-    invoice = await enrichInvoiceWithSefazAndCatalog(invoice, userLocation, localState);
-  }
+  invoice = await enrichInvoiceWithSefazAndCatalog(invoice, userLocation, localState);
 
   return {
     ok: true,
     invoice,
     validChecksum: parsedKey.validChecksum,
-    needsWebViewFallback: Boolean(qrUrl && (!sefaz || sefaz.items.length === 0)),
+    sefazError: sefazError || null,
+    needsWebViewFallback: Boolean(qrUrl && (!sefaz || !sefaz.items?.length || !(sefaz.totalValue > 0))),
+    needsInteractiveSefaz: Boolean(
+      sourceStatus === 'sefaz_captcha' ||
+      (!qrUrl && accessKey) ||
+      (qrUrl && (!sefaz || !sefaz.items?.length))
+    ),
+    sefazPortalUrl: buildSefazLookupUrl(accessKey, qrUrl, parsedKey?.state),
   };
 }
