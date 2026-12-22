@@ -1600,6 +1600,175 @@ assert.equal(parsedMasked.totalValue, 2463.86);
 assert.equal(parsedMasked.itemsCount, 3);
 assert.equal(parsedMasked.items.length, 0, 'Itens mascarados A.../B... não devem ser salvos como nomes de produto');
 
+// -----------------------------------------------------------------------------
+// Teste 22: Espelhamento JSON Automático do Estoque (boalista.inventory.v1 + SAF)
+// -----------------------------------------------------------------------------
+const {
+  INVENTORY_JSON_SCHEMA,
+  DEFAULT_INVENTORY_JSON_FILENAME,
+  extractFriendlySafFolderLabel,
+  buildInventoryJsonPayload,
+  serializeInventoryJson,
+  parseInventoryJsonPayload,
+  findMatchingSafFileUris,
+  writeInventoryJsonToSafDirectory,
+  readInventoryJsonFromSafDirectory,
+} = loadSrcModule('src/services/inventoryAutoBackupService.js');
+
+// 22A: Schema e cálculos de resumo
+const sampleInvForJson = [
+  {
+    id: 'inv_1',
+    barcode: '7894900011517',
+    name: 'Refrigerante Coca-Cola 2L',
+    brand: 'Coca-Cola',
+    quantity: '2L',
+    categories: 'Bebidas',
+    price: 8.499,
+    stockQty: 3,
+    lowestSefazPrice: 7.99,
+    bestSefazStore: 'Total Atacado',
+    bestSefazAddress: 'Av. ACM, Salvador - BA',
+    imageUrl: 'https://example.com/coca.png',
+    notes: 'Corredor 2',
+    createdAt: 1734860000000,
+    updatedAt: 1734860100000,
+  },
+  {
+    id: 'inv_2',
+    barcode: '7891000315507',
+    name: 'Café Pilão 500g',
+    brand: 'Pilão',
+    quantity: '500g',
+    categories: 'Mercearia',
+    price: 19.9,
+    stockQty: 2,
+    lowestSefazPrice: 0,
+    createdAt: 1734860000000,
+    updatedAt: 1734860200000,
+  },
+  {
+    id: 'inv_3',
+    barcode: '7896006711111',
+    name: 'Arroz Tio João 5kg',
+    categories: 'Mercearia',
+    price: 27.5,
+    stockQty: 1,
+  },
+  {
+    id: 'inv_4',
+    barcode: '',
+    name: 'Açúcar Cristal 1kg',
+    categories: 'Mercearia',
+    price: 4.5,
+    stockQty: 4,
+  },
+];
+const jsonPayload = buildInventoryJsonPayload(sampleInvForJson, { updatedAtMs: 1734860500000 });
+assert.equal(jsonPayload.schema, INVENTORY_JSON_SCHEMA);
+assert.equal(jsonPayload.app, 'BoaLista');
+assert.equal(jsonPayload.summary.totalProducts, 4);
+assert.equal(jsonPayload.summary.totalUnits, 10);
+// 8.50*3 (25.50) + 19.90*2 (39.80) + 27.50*1 (27.50) + 4.50*4 (18.00) = 110.80
+assert.equal(jsonPayload.summary.totalValue, 110.8);
+assert.equal(jsonPayload.items[0].price, 8.5);
+assert.equal(jsonPayload.items[0].totalValue, 25.5);
+assert.equal(jsonPayload.items[0].category, 'Bebidas');
+assert.equal(jsonPayload.items[1].lowestSefazPrice, null);
+assert.equal(jsonPayload.items[3].imageUrl, null);
+const serializedJson = serializeInventoryJson(sampleInvForJson, { updatedAtMs: 1734860500000 });
+assert.equal(JSON.parse(serializedJson).summary.totalProducts, 4);
+
+// 22B: Rótulo amigável da URI SAF
+assert.equal(
+  extractFriendlySafFolderLabel(
+    'content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FBoaLista'
+  ),
+  'Documents/BoaLista'
+);
+assert.equal(
+  extractFriendlySafFolderLabel(
+    'content://com.android.externalstorage.documents/tree/primary%3ADownload%2FBackups%2FEstoque'
+  ),
+  'Download/Backups/Estoque'
+);
+assert.equal(
+  extractFriendlySafFolderLabel(
+    'content://com.android.externalstorage.documents/tree/1234-5678%3ABoaLista'
+  ),
+  'Cartão SD/BoaLista'
+);
+
+// 22C: Mock SAF reproduzindo bug de não-truncamento ("w") e sufixo (1) do Android
+const safTreeUri = 'content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FBoaLista';
+const safFiles = new Map();
+const mockSaf = {
+  async readDirectoryAsync(dirUri) {
+    assert.equal(dirUri, safTreeUri);
+    return Array.from(safFiles.keys());
+  },
+  async deleteAsync(fileUri) {
+    safFiles.delete(fileUri);
+  },
+  async createFileAsync(_dirUri, baseName, mimeType) {
+    assert.equal(mimeType, 'application/json');
+    assert.ok(!baseName.endsWith('.json'), 'createFileAsync não deve receber extensão .json duplicada');
+    let candidate = `${safTreeUri}/document/primary%3ADocuments%2FBoaLista%2F${encodeURIComponent(`${baseName}.json`)}`;
+    let n = 1;
+    while (safFiles.has(candidate)) {
+      candidate = `${safTreeUri}/document/primary%3ADocuments%2FBoaLista%2F${encodeURIComponent(`${baseName} (${n}).json`)}`;
+      n += 1;
+    }
+    safFiles.set(candidate, '');
+    return candidate;
+  },
+  async writeAsStringAsync(fileUri, content) {
+    const prev = safFiles.get(fileUri) || '';
+    // Reproduz bug real do Android SAF: sobrescrita mais curta preserva cauda antiga
+    safFiles.set(
+      fileUri,
+      prev.length > content.length ? content + prev.slice(content.length) : content
+    );
+  },
+  async readAsStringAsync(fileUri) {
+    if (!safFiles.has(fileUri)) throw new Error('ENOENT');
+    return safFiles.get(fileUri);
+  },
+};
+
+const write4 = await writeInventoryJsonToSafDirectory(safTreeUri, serializedJson, { saf: mockSaf });
+assert.equal(write4.ok, true);
+assert.equal(safFiles.size, 1);
+
+const smallerJson = serializeInventoryJson([sampleInvForJson[0]], { updatedAtMs: 1734860900000 });
+assert.ok(smallerJson.length < serializedJson.length);
+const write1 = await writeInventoryJsonToSafDirectory(safTreeUri, smallerJson, {
+  saf: mockSaf,
+  previousFileUri: write4.fileUri,
+  previousBytes: write4.bytes,
+});
+assert.equal(write1.ok, true);
+assert.equal(safFiles.size, 1, 'Não deve criar arquivo duplicado (1) no SAF');
+const finalUri = Array.from(safFiles.keys())[0];
+assert.equal(findMatchingSafFileUris([finalUri], DEFAULT_INVENTORY_JSON_FILENAME).length, 1);
+const parsedAfterShrink = JSON.parse(safFiles.get(finalUri));
+assert.equal(parsedAfterShrink.items.length, 1, 'JSON reduzido não pode manter bytes antigos no final');
+assert.equal(parsedAfterShrink.summary.totalProducts, 1);
+
+// 22D: Leitura e parse tolerante (schema v1, array puro, JSON inválido)
+const readBack = await readInventoryJsonFromSafDirectory(safTreeUri, { saf: mockSaf });
+assert.equal(readBack.ok, true);
+assert.equal(readBack.schema, INVENTORY_JSON_SCHEMA);
+assert.equal(readBack.items.length, 1);
+assert.equal(readBack.items[0].barcode, '7894900011517');
+
+const parsedArray = parseInventoryJsonPayload([{ name: 'Sabão em Pó', barcode: '12345678' }]);
+assert.equal(parsedArray.ok, true);
+assert.equal(parsedArray.items.length, 1);
+
+const parsedBroken = parseInventoryJsonPayload('{quebrado');
+assert.equal(parsedBroken.ok, false);
+
 console.log('ALL VERIFICATION CHECKS PASSED:', {
   apkProducts: meta.totalApkProducts,
   apkCategories: meta.totalApkCategories,

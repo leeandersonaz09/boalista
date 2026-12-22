@@ -9,6 +9,7 @@ import * as FileSystem from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import * as XLSX from 'xlsx';
 import { generateDanfePdfBase64 } from './danfePdfService';
+import { serializeInventoryJson } from './inventoryAutoBackupService';
 
 export { generateDanfePdfBase64 };
 
@@ -1423,4 +1424,22 @@ export async function exportBackupJsonFile(jsonString, filenamePrefix = 'backup_
     dialogTitle: 'Exportar Backup BoaLista (.json)',
     uti: 'public.json',
   });
+}
+
+export async function exportInventoryToJsonFile(items = [], filenamePrefix = 'estoque_boalista') {
+  const list = Array.isArray(items) ? items : [];
+  if (list.length === 0) {
+    return { ok: false, error: 'Não há produtos no estoque para exportar.' };
+  }
+  const content = serializeInventoryJson(list);
+  const filename = buildSafeFilename(filenamePrefix, 'estoque_boalista', 'json');
+  const res = await saveAndShareExportedFile({
+    content,
+    isBase64: false,
+    mimeType: 'application/json',
+    filename,
+    dialogTitle: 'Exportar Estoque em JSON (.json)',
+    uti: 'public.json',
+  });
+  return { ...res, totalItems: list.length };
 }

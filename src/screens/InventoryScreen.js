@@ -28,7 +28,19 @@ import {
   exportInventoryToExcelFile,
   exportInventoryToCsvFile,
   exportInventoryToHtmlFile,
+  exportInventoryToJsonFile,
 } from '../services/excelExportService';
+import {
+  DEFAULT_INVENTORY_JSON_FILENAME,
+  loadInventoryAutoBackupConfig,
+  subscribeInventoryAutoBackup,
+  getInventoryAutoBackupState,
+  isInventoryAutoBackupSupported,
+  pickInventoryBackupDirectory,
+  syncInventoryBackupNow,
+  disableInventoryAutoBackup,
+  readConfiguredInventoryBackup,
+} from '../services/inventoryAutoBackupService';
 import { useAppDatabase } from '../hooks/useAppDatabase';
 import ProductIcon from '../components/ProductIcon';
 import PriceSourceBadge from '../components/PriceSourceBadge';
@@ -51,6 +63,18 @@ function parseDecimalInput(raw) {
 function formatMoneyEdit(val) {
   const n = Number(val);
   return Number.isFinite(n) && n > 0 ? n.toFixed(2).replace('.', ',') : '';
+}
+
+function formatSyncTimeLabel(ts) {
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  try {
+    const d = new Date(n);
+    const pad = (v) => String(v).padStart(2, '0');
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  } catch (e) {
+    return '';
+  }
 }
 
 export default function InventoryScreen({ navigation, route }) {
@@ -105,6 +129,11 @@ export default function InventoryScreen({ navigation, route }) {
   const [exporting, setExporting] = useState(false);
   const [fabOpen, setFabOpen] = useState(false);
 
+  // Espelhamento JSON automático do estoque (pasta pública Android SAF)
+  const [autoBackup, setAutoBackup] = useState(() => getInventoryAutoBackupState());
+  const [autoBackupModalVisible, setAutoBackupModalVisible] = useState(false);
+  const [autoBackupBusy, setAutoBackupBusy] = useState(false);
+
   // Modal de Endereço do Mercado + Waze / Google Maps
   const [selectedStoreModal, setSelectedStoreModal] = useState(null);
   const [resumeModalAfterAddress, setResumeModalAfterAddress] = useState(null);
@@ -115,7 +144,10 @@ export default function InventoryScreen({ navigation, route }) {
   const lastSavedTimerRef = useRef(null);
 
   useEffect(() => {
+    const unsub = subscribeInventoryAutoBackup(setAutoBackup);
+    loadInventoryAutoBackupConfig().catch(() => {});
     return () => {
+      unsub();
       if (lastSavedTimerRef.current) clearTimeout(lastSavedTimerRef.current);
     };
   }, []);
@@ -776,7 +808,9 @@ export default function InventoryScreen({ navigation, route }) {
           ? await exportInventoryToExcelFile(list)
           : kind === 'csv'
             ? await exportInventoryToCsvFile(list)
-            : await exportInventoryToHtmlFile(list);
+            : kind === 'json'
+              ? await exportInventoryToJsonFile(list)
+              : await exportInventoryToHtmlFile(list);
       if (!res.ok) {
         Alert.alert('Exportação', res.error || 'Falha ao gerar arquivo.');
       } else if (Platform.OS === 'web') {
@@ -787,6 +821,121 @@ export default function InventoryScreen({ navigation, route }) {
     } finally {
       setExporting(false);
     }
+  };
+
+  const handlePickAutoBackupFolder = async () => {
+    setAutoBackupBusy(true);
+    try {
+      const res = await pickInventoryBackupDirectory(allInventory);
+      if (res?.cancelled) return;
+      if (res?.ok) {
+        Alert.alert(
+          'Pasta JSON Ativada',
+          `Arquivo "${DEFAULT_INVENTORY_JSON_FILENAME}" salvo em "${res.folderLabel}" com ${res.itemCount} produto(s).\n\nA partir de agora, sempre que você salvar, editar ou apagar um item do estoque, esse arquivo será atualizado automaticamente.`
+        );
+      } else {
+        Alert.alert(
+          'Não foi possível ativar',
+          res?.error || 'Tente escolher uma subpasta como Documentos/BoaLista ou Download/BoaLista.'
+        );
+      }
+    } finally {
+      setAutoBackupBusy(false);
+    }
+  };
+
+  const handleSyncAutoBackupNow = async () => {
+    setAutoBackupBusy(true);
+    try {
+      const res = await syncInventoryBackupNow(allInventory);
+      if (res?.ok) {
+        Alert.alert(
+          'JSON Atualizado',
+          `"${DEFAULT_INVENTORY_JSON_FILENAME}" atualizado em "${res.folderLabel}" com ${res.itemCount} produto(s).`
+        );
+      } else {
+        Alert.alert(
+          'Falha ao atualizar',
+          res?.error || 'Verifique se a pasta ainda existe e tem permissão de escrita.'
+        );
+      }
+    } finally {
+      setAutoBackupBusy(false);
+    }
+  };
+
+  const handleRestoreFromAutoBackup = async () => {
+    setAutoBackupBusy(true);
+    try {
+      const readRes = await readConfiguredInventoryBackup();
+      if (!readRes?.ok) {
+        Alert.alert(
+          'Não foi possível ler',
+          readRes?.error || `Arquivo "${DEFAULT_INVENTORY_JSON_FILENAME}" não encontrado.`
+        );
+        return;
+      }
+      const foundCount = readRes.items.length;
+      if (foundCount === 0) {
+        Alert.alert('Arquivo vazio', 'O arquivo JSON encontrado não contém produtos válidos.');
+        return;
+      }
+      Alert.alert(
+        'Restaurar Estoque do JSON',
+        `Foram encontrados ${foundCount} produto(s) em "${autoBackup.fileName || DEFAULT_INVENTORY_JSON_FILENAME}".\n\nComo deseja restaurar?`,
+        [
+          { text: 'Cancelar', style: 'cancel' },
+          {
+            text: 'Mesclar (novos)',
+            onPress: async () => {
+              const imp = await databaseService.importInventoryFromJson(readRes.items, 'merge', {
+                skipAutoBackup: true,
+              });
+              if (imp?.ok) {
+                Alert.alert(
+                  'Estoque Mesclado',
+                  `${imp.added} produto(s) adicionado(s), ${imp.skipped} já existente(s). Total atual: ${imp.total}.`
+                );
+              }
+            },
+          },
+          {
+            text: 'Substituir tudo',
+            style: 'destructive',
+            onPress: async () => {
+              const imp = await databaseService.importInventoryFromJson(readRes.items, 'replace', {
+                skipAutoBackup: true,
+              });
+              if (imp?.ok) {
+                Alert.alert(
+                  'Estoque Restaurado',
+                  `Estoque substituído com ${imp.total} produto(s) do arquivo JSON.`
+                );
+              }
+            },
+          },
+        ]
+      );
+    } finally {
+      setAutoBackupBusy(false);
+    }
+  };
+
+  const handleDisableAutoBackup = () => {
+    Alert.alert(
+      'Desativar Pasta Automática',
+      'O BoaLista vai parar de atualizar o arquivo automaticamente.\n\nO arquivo JSON já salvo na pasta do celular NÃO será apagado.',
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Desativar',
+          style: 'destructive',
+          onPress: async () => {
+            await disableInventoryAutoBackup();
+          },
+        },
+      ]
+    );
   };
 
   const handleCopyBarcode = async (code) => {
@@ -1204,6 +1353,73 @@ export default function InventoryScreen({ navigation, route }) {
           </Text>
         </TouchableOpacity>
       </View>
+
+      {/* Barra discreta de status da Pasta JSON Automática */}
+      <TouchableOpacity
+        style={[
+          styles.autoBackupStrip,
+          autoBackup.enabled && !autoBackup.lastError && styles.autoBackupStripActive,
+          autoBackup.enabled && autoBackup.lastError && styles.autoBackupStripError,
+        ]}
+        activeOpacity={0.82}
+        onPress={() => setAutoBackupModalVisible(true)}
+      >
+        {autoBackup.syncing ? (
+          <ActivityIndicator size="small" color={colors.primaryDark} />
+        ) : (
+          <Ionicons
+            name={
+              !autoBackup.enabled
+                ? 'folder-open-outline'
+                : autoBackup.lastError
+                  ? 'alert-circle'
+                  : 'checkmark-circle'
+            }
+            size={16}
+            color={
+              !autoBackup.enabled
+                ? colors.textSecondary
+                : autoBackup.lastError
+                  ? colors.red
+                  : colors.primaryDark
+            }
+          />
+        )}
+        <Text
+          style={[
+            styles.autoBackupStripText,
+            autoBackup.enabled && !autoBackup.lastError && { color: colors.primaryDark },
+            autoBackup.enabled && autoBackup.lastError && { color: colors.red },
+          ]}
+          numberOfLines={1}
+        >
+          {autoBackup.syncing
+            ? `Atualizando ${autoBackup.fileName || DEFAULT_INVENTORY_JSON_FILENAME}...`
+            : !autoBackup.enabled
+              ? 'Pasta JSON automática: Desativada'
+              : autoBackup.lastError
+                ? 'Erro no JSON automático • Toque para corrigir'
+                : `JSON auto: ${autoBackup.folderLabel || 'Pasta do celular'}${
+                    autoBackup.lastSyncedAt ? ` • ${formatSyncTimeLabel(autoBackup.lastSyncedAt)}` : ''
+                  }`}
+        </Text>
+        <View
+          style={[
+            styles.autoBackupStripPill,
+            autoBackup.enabled && !autoBackup.lastError && { backgroundColor: colors.primary },
+            autoBackup.enabled && autoBackup.lastError && { backgroundColor: colors.red },
+          ]}
+        >
+          <Text
+            style={[
+              styles.autoBackupStripPillText,
+              autoBackup.enabled && { color: colors.white },
+            ]}
+          >
+            {autoBackup.enabled ? (autoBackup.lastError ? 'Corrigir' : 'Configurar') : 'Ativar'}
+          </Text>
+        </View>
+      </TouchableOpacity>
 
       {/* Filtros de Categoria */}
       <View style={{ flexShrink: 0 }}>
@@ -1906,7 +2122,202 @@ export default function InventoryScreen({ navigation, route }) {
               <Ionicons name="chevron-forward" size={18} color={colors.textTertiary} />
             </TouchableOpacity>
 
+            <TouchableOpacity
+              style={styles.exportOptionBtn}
+              disabled={exporting}
+              onPress={() => handleExport('json')}
+            >
+              <Ionicons name="code-slash-outline" size={20} color="#6D28D9" />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.exportOptTitle}>Dados JSON do Estoque (.json)</Text>
+                <Text style={styles.exportOptSub}>Exportação avulsa no formato boalista.inventory.v1</Text>
+              </View>
+              <Ionicons name="chevron-forward" size={18} color={colors.textTertiary} />
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[
+                styles.exportOptionBtn,
+                { borderColor: colors.primary, backgroundColor: colors.primaryTint },
+              ]}
+              disabled={exporting}
+              onPress={() => {
+                setExportModalVisible(false);
+                setAutoBackupModalVisible(true);
+              }}
+            >
+              <Ionicons name="folder-open" size={20} color={colors.primaryDark} />
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.exportOptTitle, { color: colors.primaryDark }]}>
+                  Pasta JSON Automática (outros apps)
+                </Text>
+                <Text style={styles.exportOptSub}>
+                  {autoBackup.enabled
+                    ? `Ativa em ${autoBackup.folderLabel || 'Pasta do celular'}`
+                    : 'Salva sozinho a cada produto adicionado ou editado'}
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={18} color={colors.primaryDark} />
+            </TouchableOpacity>
+
             {exporting && <ActivityIndicator color={colors.primary} style={{ marginTop: 8 }} />}
+          </View>
+        </View>
+      </Modal>
+
+      {/* MODAL 7: PASTA JSON AUTOMÁTICA DO ESTOQUE (ANDROID SAF) */}
+      <Modal
+        visible={autoBackupModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setAutoBackupModalVisible(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={[styles.modalCard, { maxHeight: '88%', paddingBottom: modalBottomPad }]}>
+            <View style={styles.modalHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.modalTitle}>Pasta JSON Automática</Text>
+                <Text style={{ fontSize: 12, color: colors.textSecondary }}>
+                  Espelha somente o estoque em {DEFAULT_INVENTORY_JSON_FILENAME}
+                </Text>
+              </View>
+              <TouchableOpacity onPress={() => setAutoBackupModalVisible(false)}>
+                <Ionicons name="close" size={24} color={colors.textSecondary} />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false}>
+              <View style={styles.autoBackupInfoBox}>
+                <Ionicons name="information-circle-outline" size={18} color={colors.primaryDark} />
+                <Text style={styles.autoBackupInfoText}>
+                  Escolha uma pasta pública do celular (ex.: Documentos/BoaLista). Sempre que você adicionar, editar, alterar quantidade ou apagar um produto, o arquivo JSON é atualizado automaticamente — acessível por outros apps e preservado mesmo se o BoaLista for desinstalado.
+                </Text>
+              </View>
+
+              {!autoBackup.enabled ? (
+                isInventoryAutoBackupSupported() ? (
+                  <View style={{ gap: 10 }}>
+                    <TouchableOpacity
+                      style={[styles.saveBtn, { paddingVertical: 13 }]}
+                      disabled={autoBackupBusy}
+                      onPress={handlePickAutoBackupFolder}
+                    >
+                      {autoBackupBusy ? (
+                        <ActivityIndicator size="small" color={colors.white} />
+                      ) : (
+                        <>
+                          <Ionicons name="folder-open" size={18} color={colors.white} />
+                          <Text style={styles.saveBtnText}>Escolher Pasta no Celular</Text>
+                        </>
+                      )}
+                    </TouchableOpacity>
+                    <Text style={styles.autoBackupHint}>
+                      Dica: no Android, escolha ou crie uma subpasta dentro de Documentos ou Download (o sistema não libera a raiz de Download).
+                    </Text>
+                  </View>
+                ) : (
+                  <View style={{ gap: 10 }}>
+                    <View style={styles.autoBackupDetailCard}>
+                      <Text style={styles.autoBackupDetailValue}>
+                        A sincronização contínua em pasta pública usa o seletor nativo Android (SAF) e fica disponível no aplicativo Android.
+                      </Text>
+                    </View>
+                    <TouchableOpacity
+                      style={[styles.saveBtn, { paddingVertical: 13 }]}
+                      disabled={exporting}
+                      onPress={() => {
+                        setAutoBackupModalVisible(false);
+                        handleExport('json');
+                      }}
+                    >
+                      <Ionicons name="download-outline" size={18} color={colors.white} />
+                      <Text style={styles.saveBtnText}>Baixar {DEFAULT_INVENTORY_JSON_FILENAME}</Text>
+                    </TouchableOpacity>
+                  </View>
+                )
+              ) : (
+                <View style={{ gap: 10 }}>
+                  <View style={styles.autoBackupDetailCard}>
+                    <View style={styles.autoBackupDetailRow}>
+                      <Text style={styles.autoBackupDetailLabel}>Pasta</Text>
+                      <Text style={styles.autoBackupDetailValue} numberOfLines={2}>
+                        {autoBackup.folderLabel || 'Pasta do celular'}
+                      </Text>
+                    </View>
+                    <View style={styles.autoBackupDetailRow}>
+                      <Text style={styles.autoBackupDetailLabel}>Arquivo</Text>
+                      <Text style={styles.autoBackupDetailValue}>
+                        {autoBackup.fileName || DEFAULT_INVENTORY_JSON_FILENAME}
+                      </Text>
+                    </View>
+                    <View style={styles.autoBackupDetailRow}>
+                      <Text style={styles.autoBackupDetailLabel}>Último salvamento</Text>
+                      <Text style={styles.autoBackupDetailValue}>
+                        {autoBackup.lastSyncedAt
+                          ? `${formatSyncTimeLabel(autoBackup.lastSyncedAt)} • ${
+                              autoBackup.lastItemCount ?? 0
+                            } prod. • ${((Number(autoBackup.lastBytes) || 0) / 1024)
+                              .toFixed(1)
+                              .replace('.', ',')} KB`
+                          : 'Aguardando'}
+                      </Text>
+                    </View>
+                    {autoBackup.lastError ? (
+                      <View style={styles.autoBackupErrorBox}>
+                        <Ionicons name="warning" size={15} color={colors.red} />
+                        <Text style={styles.autoBackupErrorText}>{autoBackup.lastError}</Text>
+                      </View>
+                    ) : null}
+                  </View>
+
+                  <TouchableOpacity
+                    style={[styles.saveBtn, { paddingVertical: 12 }]}
+                    disabled={autoBackupBusy}
+                    onPress={handleSyncAutoBackupNow}
+                  >
+                    {autoBackupBusy ? (
+                      <ActivityIndicator size="small" color={colors.white} />
+                    ) : (
+                      <>
+                        <Ionicons name="sync" size={18} color={colors.white} />
+                        <Text style={styles.saveBtnText}>Atualizar Arquivo Agora</Text>
+                      </>
+                    )}
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={styles.autoBackupSecondaryBtn}
+                    disabled={autoBackupBusy}
+                    onPress={handlePickAutoBackupFolder}
+                  >
+                    <Ionicons name="folder-outline" size={18} color={colors.primaryDark} />
+                    <Text style={styles.autoBackupSecondaryBtnText}>Trocar Pasta</Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={styles.autoBackupSecondaryBtn}
+                    disabled={autoBackupBusy}
+                    onPress={handleRestoreFromAutoBackup}
+                  >
+                    <Ionicons name="cloud-upload-outline" size={18} color={colors.blue} />
+                    <Text style={[styles.autoBackupSecondaryBtnText, { color: colors.blue }]}>
+                      Restaurar Estoque deste JSON
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[styles.autoBackupSecondaryBtn, { borderColor: colors.redLight, backgroundColor: '#FEF2F2' }]}
+                    disabled={autoBackupBusy}
+                    onPress={handleDisableAutoBackup}
+                  >
+                    <Ionicons name="power-outline" size={18} color={colors.red} />
+                    <Text style={[styles.autoBackupSecondaryBtnText, { color: colors.red }]}>
+                      Desativar Pasta Automática
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              )}
+            </ScrollView>
           </View>
         </View>
       </Modal>
@@ -2656,5 +3067,124 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '700',
     color: '#92400E',
+  },
+  autoBackupStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    marginHorizontal: 14,
+    marginTop: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: radius.md,
+    backgroundColor: colors.white,
+    borderWidth: 1,
+    borderColor: colors.cardBorder,
+  },
+  autoBackupStripActive: {
+    backgroundColor: '#ECFDF5',
+    borderColor: '#A7F3D0',
+  },
+  autoBackupStripError: {
+    backgroundColor: '#FEF2F2',
+    borderColor: '#FECACA',
+  },
+  autoBackupStripText: {
+    flex: 1,
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: colors.textSecondary,
+  },
+  autoBackupStripPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: radius.full,
+    backgroundColor: colors.grayBackground,
+  },
+  autoBackupStripPillText: {
+    fontSize: 10.5,
+    fontWeight: '800',
+    color: colors.textPrimary,
+  },
+  autoBackupInfoBox: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    backgroundColor: colors.primaryTint,
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
+    borderRadius: radius.md,
+    padding: 10,
+    marginBottom: 12,
+  },
+  autoBackupInfoText: {
+    flex: 1,
+    fontSize: 12,
+    lineHeight: 17,
+    color: colors.primaryDark,
+    fontWeight: '600',
+  },
+  autoBackupHint: {
+    fontSize: 11.5,
+    lineHeight: 16,
+    color: colors.textSecondary,
+    textAlign: 'center',
+  },
+  autoBackupDetailCard: {
+    backgroundColor: colors.grayBackground,
+    borderRadius: radius.md,
+    padding: 12,
+    gap: 8,
+    borderWidth: 1,
+    borderColor: colors.cardBorder,
+  },
+  autoBackupDetailRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  autoBackupDetailLabel: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.textSecondary,
+  },
+  autoBackupDetailValue: {
+    flex: 1,
+    textAlign: 'right',
+    fontSize: 12,
+    fontWeight: '800',
+    color: colors.textPrimary,
+  },
+  autoBackupErrorBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#FEF2F2',
+    borderRadius: radius.sm,
+    padding: 8,
+    marginTop: 2,
+  },
+  autoBackupErrorText: {
+    flex: 1,
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: colors.red,
+  },
+  autoBackupSecondaryBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    paddingVertical: 11,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.cardBorder,
+    backgroundColor: colors.white,
+  },
+  autoBackupSecondaryBtnText: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: colors.primaryDark,
   },
 });

@@ -25,6 +25,11 @@ import {
   normalizeText,
 } from './catalogEngine';
 import { migrateAppStateInventory } from './inventoryMigrationService';
+import {
+  loadInventoryAutoBackupConfig,
+  scheduleInventoryAutoBackup,
+  parseInventoryJsonPayload,
+} from './inventoryAutoBackupService';
 import { formatStoreFullAddress, haversineMeters } from './locationService';
 import { STORE_GROUPS, SEED_STORES, buildSeedCoupons } from '../data/seedData';
 import { hashBarcodeBoaLista, normalizeBarcode } from '../utils/barcodeCrypto';
@@ -164,9 +169,16 @@ async function openNativeSqlite() {
   }
 }
 
-async function persistState(nextState) {
+async function persistState(nextState, options = {}) {
+  const inventoryChanged = appState?.inventory !== nextState?.inventory;
   appState = nextState;
   notifyListeners();
+
+  if (inventoryChanged && !options.skipAutoBackup) {
+    try {
+      scheduleInventoryAutoBackup(appState.inventory || []);
+    } catch (e) {}
+  }
 
   const serialized = JSON.stringify(appState);
   try {
@@ -404,6 +416,7 @@ export async function initDatabase() {
       appState = createInitialAppState();
     }
     initialized = true;
+    loadInventoryAutoBackupConfig().catch(() => {});
     notifyListeners();
     return appState;
   })();
@@ -1560,6 +1573,119 @@ export const databaseService = {
 
   async clearAllInventory() {
     await persistState({ ...appState, inventory: [] });
+  },
+
+  async importInventoryFromJson(rawJsonOrObj, mode = 'merge', options = {}) {
+    const parsed = parseInventoryJsonPayload(rawJsonOrObj);
+    if (!parsed.ok) return parsed;
+
+    const now = Date.now();
+    const toTs = (val, fallback) => {
+      if (typeof val === 'number' && Number.isFinite(val) && val > 0) return Math.round(val);
+      if (typeof val === 'string' && val.trim()) {
+        const ms = Date.parse(val);
+        if (Number.isFinite(ms) && ms > 0) return Math.round(ms);
+      }
+      return fallback;
+    };
+
+    const normalizedIncoming = parsed.items.map((it, idx) => {
+      const cleanBar = normalizeBarcode(it.barcode || '');
+      const priceNum = Number(it.price);
+      const price = Number.isFinite(priceNum) && priceNum >= 0 ? Number(priceNum.toFixed(2)) : 0;
+      const qtyNum = Number(it.stockQty ?? 1);
+      const stockQty = Number.isFinite(qtyNum) ? Math.max(0, Math.round(qtyNum)) : 1;
+      const sefazNum = Number(it.lowestSefazPrice);
+      const lowestSefazPrice =
+        it.lowestSefazPrice !== null &&
+        it.lowestSefazPrice !== undefined &&
+        it.lowestSefazPrice !== '' &&
+        Number.isFinite(sefazNum) &&
+        sefazNum > 0
+          ? Number(sefazNum.toFixed(2))
+          : null;
+      const name = String(it.name || '').trim() || (cleanBar ? `Produto ${cleanBar}` : `Item ${idx + 1}`);
+      return {
+        id: it.id ? String(it.id) : `inv_${now}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+        barcode: cleanBar,
+        name,
+        sourceName: it.sourceName ? String(it.sourceName).trim() : name,
+        brand: String(it.brand || '').trim(),
+        quantity: String(it.quantity || '').trim(),
+        categories: String(it.category || it.categories || 'Mercearia').trim() || 'Mercearia',
+        price,
+        stockQty,
+        lowestSefazPrice,
+        bestSefazStore: String(it.bestSefazStore || '').trim(),
+        bestSefazAddress: String(it.bestSefazAddress || '').trim(),
+        imageUrl: it.imageUrl ? String(it.imageUrl).trim() : null,
+        notes: String(it.notes || '').trim(),
+        createdAt: toTs(it.createdAt, now),
+        updatedAt: toTs(it.updatedAt, now),
+      };
+    });
+
+    let nextInventory = [];
+    let added = 0;
+    let skipped = 0;
+
+    if (mode === 'replace') {
+      nextInventory = normalizedIncoming;
+      added = normalizedIncoming.length;
+    } else {
+      nextInventory = [...(appState.inventory || [])];
+      const existingBarcodes = new Set(
+        nextInventory.map((it) => normalizeBarcode(it?.barcode || '')).filter(Boolean)
+      );
+      const existingIds = new Set(nextInventory.map((it) => String(it?.id || '')).filter(Boolean));
+      const existingNames = new Set(
+        nextInventory
+          .filter((it) => !normalizeBarcode(it?.barcode || ''))
+          .map((it) => normalizeText(it?.name || ''))
+          .filter(Boolean)
+      );
+
+      for (const item of normalizedIncoming) {
+        const dupByBar = item.barcode && existingBarcodes.has(item.barcode);
+        const dupById = item.id && existingIds.has(item.id);
+        const dupByName = !item.barcode && existingNames.has(normalizeText(item.name));
+        if (dupByBar || dupById || dupByName) {
+          skipped += 1;
+          continue;
+        }
+        nextInventory.push(item);
+        if (item.barcode) existingBarcodes.add(item.barcode);
+        if (item.id) existingIds.add(item.id);
+        if (!item.barcode) existingNames.add(normalizeText(item.name));
+        added += 1;
+      }
+    }
+
+    let customProducts = [...(appState.customProducts || [])];
+    let shoplists = [...(appState.shoplists || [])];
+    for (const record of nextInventory) {
+      if (record.barcode) {
+        const syncRes = syncCatalogAndListsWithInventoryItem(
+          { ...appState, customProducts, shoplists },
+          record,
+          ''
+        );
+        customProducts = syncRes.customProducts;
+        shoplists = syncRes.shoplists;
+      }
+    }
+
+    await persistState(
+      { ...appState, inventory: nextInventory, customProducts, shoplists },
+      { skipAutoBackup: Boolean(options?.skipAutoBackup) }
+    );
+    return {
+      ok: true,
+      mode: mode === 'replace' ? 'replace' : 'merge',
+      added,
+      skipped,
+      total: nextInventory.length,
+    };
   },
 
   async importBackupJSON(rawJsonString) {
