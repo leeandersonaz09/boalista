@@ -321,18 +321,40 @@ export function resolveProduct(state, productId) {
  * 2) Mapa de EANs conhecidos
  * 3) Hash HMAC-MD5 exato do BoaLista contra os 26.547 produtos reais do APK
  */
+const customProductIndexCache = new WeakMap();
+
+function getCustomProductBarcodeIndex(customProducts) {
+  if (!Array.isArray(customProducts) || customProducts.length === 0) return null;
+  let cached = customProductIndexCache.get(customProducts);
+  if (cached && cached.length === customProducts.length) return cached;
+  const byBarcode = new Map();
+  const byHash = new Map();
+  for (let i = 0; i < customProducts.length; i++) {
+    const p = customProducts[i];
+    if (!p) continue;
+    if (p.barcode && !byBarcode.has(p.barcode)) byBarcode.set(p.barcode, p);
+    if (p.hashedBarcode && !byHash.has(p.hashedBarcode)) byHash.set(p.hashedBarcode, p);
+  }
+  cached = { length: customProducts.length, byBarcode, byHash };
+  customProductIndexCache.set(customProducts, cached);
+  return cached;
+}
+
 export function findProductByBarcode(state, rawBarcode) {
   const normalized = normalizeBarcode(rawBarcode);
   if (!normalized) return { product: null, hashedBarcode: '', barcode: '' };
 
-  // 1. Custom/scraped products
-  const custom = (state.customProducts || []).find(
-    (p) => p.barcode === normalized || p.hashedBarcode === hashBarcodeBoaLista(normalized)
-  );
+  const primaryHash = hashBarcodeBoaLista(normalized);
+
+  // 1. Custom/scraped products (índice O(1) com cache WeakMap, sem recalcular HMAC-MD5 em loop!)
+  const customIdx = getCustomProductBarcodeIndex(state?.customProducts);
+  const custom = customIdx
+    ? customIdx.byBarcode.get(normalized) || customIdx.byHash.get(primaryHash) || null
+    : null;
   if (custom) {
     return {
       product: custom,
-      hashedBarcode: custom.hashedBarcode || hashBarcodeBoaLista(normalized),
+      hashedBarcode: custom.hashedBarcode || primaryHash,
       barcode: normalized,
       matchSource: 'local-custom',
     };
@@ -343,8 +365,9 @@ export function findProductByBarcode(state, rawBarcode) {
   if (normalized.length === 12) candidates.push('0' + normalized);
   if (normalized.length === 13 && normalized.startsWith('0')) candidates.push(normalized.slice(1));
 
-  for (const code of candidates) {
-    const h = hashBarcodeBoaLista(code);
+  for (let i = 0; i < candidates.length; i++) {
+    const code = candidates[i];
+    const h = i === 0 ? primaryHash : hashBarcodeBoaLista(code);
     const match = productByHashedBarcode.get(h);
     if (match) {
       return {
@@ -361,7 +384,7 @@ export function findProductByBarcode(state, rawBarcode) {
   if (knownId && productById.has(knownId)) {
     return {
       product: { ...productById.get(knownId), barcode: normalized },
-      hashedBarcode: hashBarcodeBoaLista(normalized),
+      hashedBarcode: primaryHash,
       barcode: normalized,
       matchSource: 'seed-ean',
     };
@@ -369,7 +392,7 @@ export function findProductByBarcode(state, rawBarcode) {
 
   return {
     product: null,
-    hashedBarcode: hashBarcodeBoaLista(normalized),
+    hashedBarcode: primaryHash,
     barcode: normalized,
     matchSource: null,
   };
@@ -1249,7 +1272,12 @@ export function syncCatalogAndListsWithInventoryItem(state, invRecord, previousB
     }
   } else {
     const apkStaticMatch = productByHashedBarcode.get(hashed) || null;
-    const nextProdId = Math.max(900000, ...customProducts.map((p) => Number(p.id) || 0)) + 1;
+    let maxCustomId = 900000;
+    for (let i = 0; i < customProducts.length; i++) {
+      const idNum = Number(customProducts[i]?.id) || 0;
+      if (idNum > maxCustomId) maxCustomId = idNum;
+    }
+    const nextProdId = maxCustomId + 1;
     const newProd = {
       id: nextProdId,
       type: apkStaticMatch?.type ?? 0,
@@ -1299,5 +1327,360 @@ export function syncCatalogAndListsWithInventoryItem(state, invRecord, previousB
     shoplists: nextShoplists,
     customProductId,
     synced,
+  };
+}
+
+export function removeInventoryItemsByIds(inventory = [], ids = []) {
+  const list = Array.isArray(inventory) ? inventory : [];
+  const idSet = new Set(
+    Array.from(ids || [])
+      .filter((id) => id !== null && id !== undefined && String(id).trim() !== '')
+      .map((id) => String(id))
+  );
+  if (idSet.size === 0) {
+    return {
+      inventory: [...list],
+      deletedCount: 0,
+      remainingCount: list.length,
+    };
+  }
+  const remaining = list.filter((it) => !idSet.has(String(it?.id)));
+  const deletedCount = list.length - remaining.length;
+  return {
+    inventory: remaining,
+    deletedCount,
+    remainingCount: remaining.length,
+  };
+}
+
+function parseFlexiblePriceValue(raw) {
+  if (raw === undefined || raw === null || raw === '') return { provided: false, value: null };
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw >= 0
+      ? { provided: true, value: Number(raw.toFixed(2)) }
+      : { provided: false, value: null };
+  }
+  const clean = String(raw).replace(/[^\d.,]/g, '').trim();
+  if (!clean) return { provided: false, value: null };
+  const normalized =
+    clean.includes(',') && clean.includes('.')
+      ? clean.replace(/\./g, '').replace(',', '.')
+      : clean.includes(',')
+        ? clean.replace(',', '.')
+        : clean;
+  const num = Number(normalized);
+  return Number.isFinite(num) && num >= 0
+    ? { provided: true, value: Number(num.toFixed(2)) }
+    : { provided: false, value: null };
+}
+
+function parseFlexibleStockQty(raw) {
+  if (raw === undefined || raw === null || raw === '') return { provided: false, value: null };
+  const num = Number(typeof raw === 'string' ? raw.replace(',', '.').trim() : raw);
+  if (!Number.isFinite(num) || num < 0) return { provided: false, value: null };
+  return { provided: true, value: Math.max(0, Math.round(num)) };
+}
+
+function parseOptionalTimestamp(val, fallback) {
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) return Math.round(val);
+  if (typeof val === 'string' && val.trim()) {
+    const ms = Date.parse(val);
+    if (Number.isFinite(ms) && ms > 0) return Math.round(ms);
+  }
+  return fallback;
+}
+
+/**
+ * Faz o parse tolerante de JSON de estoque:
+ * aceita `{ items: [...] }`, `{ inventory: [...] }` ou array direto `[...]`.
+ */
+export function parseInventoryJsonPayload(rawOrObj) {
+  try {
+    const parsed = typeof rawOrObj === 'string' ? JSON.parse(rawOrObj) : rawOrObj;
+    let rawItems = null;
+    let schema = null;
+    let updatedAt = null;
+
+    if (Array.isArray(parsed)) {
+      rawItems = parsed;
+    } else if (parsed && typeof parsed === 'object') {
+      schema = typeof parsed.schema === 'string' ? parsed.schema : null;
+      updatedAt = parsed.updatedAt || null;
+      if (Array.isArray(parsed.items)) {
+        rawItems = parsed.items;
+      } else if (Array.isArray(parsed.inventory)) {
+        rawItems = parsed.inventory;
+      }
+    }
+
+    if (!rawItems) {
+      return {
+        ok: false,
+        error: 'Formato JSON inválido: esperado objeto com "items", "inventory" ou uma lista de produtos.',
+      };
+    }
+
+    const items = [];
+    let invalidSkipped = 0;
+    for (const it of rawItems) {
+      if (!it || typeof it !== 'object') {
+        invalidSkipped += 1;
+        continue;
+      }
+      const rawName = String(
+        it.name || it.description || it.descricao || it.produto || it.title || ''
+      ).trim();
+      const rawBar = normalizeBarcode(
+        it.barcode || it.ean || it.gtin || it.codigo || it.codigoBarras || ''
+      );
+      if (!rawName && !rawBar) {
+        invalidSkipped += 1;
+        continue;
+      }
+      items.push(it);
+    }
+
+    return {
+      ok: true,
+      items,
+      invalidSkipped,
+      schema,
+      updatedAt,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err?.message || 'Não foi possível ler o conteúdo JSON.',
+    };
+  }
+}
+
+/**
+ * Compara o estoque atual com um JSON importado:
+ * - Itens já existentes (mesmo EAN, mesmo ID sem conflito de EAN, ou mesmo nome normalizado)
+ *   NÃO são duplicados: apenas têm valores (preço, quantidade, menor preço SEFAZ) e descrição
+ *   (nome, marca, volume, categoria, observações, foto) atualizados.
+ * - Itens novos são adicionados ao estoque.
+ */
+export function mergeImportedInventoryItems(existingInventory = [], rawJsonOrObj, now = Date.now()) {
+  const parsed = parseInventoryJsonPayload(rawJsonOrObj);
+  if (!parsed.ok) return parsed;
+
+  const nextInventory = (Array.isArray(existingInventory) ? existingInventory : []).map((it) => ({
+    ...it,
+  }));
+
+  const indexByBarcode = new Map();
+  const indexById = new Map();
+  const indexByNormName = new Map();
+
+  const registerIndex = (idx) => {
+    const rec = nextInventory[idx];
+    if (!rec) return;
+    const bar = normalizeBarcode(rec.barcode || '');
+    if (bar) indexByBarcode.set(bar, idx);
+    if (rec.id !== undefined && rec.id !== null && String(rec.id).trim()) {
+      indexById.set(String(rec.id), idx);
+    }
+    const norm = normalizeText(rec.name || '');
+    if (norm) indexByNormName.set(norm, idx);
+  };
+
+  for (let i = 0; i < nextInventory.length; i++) {
+    registerIndex(i);
+  }
+
+  let added = 0;
+  let updated = 0;
+  let unchanged = 0;
+  const updatedIndices = new Set();
+  const addedIndices = new Set();
+
+  parsed.items.forEach((raw, idx) => {
+    const incomingBar = normalizeBarcode(
+      raw.barcode || raw.ean || raw.gtin || raw.codigo || raw.codigoBarras || ''
+    );
+    const incomingId =
+      raw.id !== undefined && raw.id !== null && String(raw.id).trim() ? String(raw.id).trim() : '';
+    const incomingName = String(
+      raw.name || raw.description || raw.descricao || raw.produto || raw.title || ''
+    ).trim();
+    const incomingBrand = String(raw.brand || raw.marca || '').trim();
+    const incomingQtyText = String(
+      raw.quantity || raw.volume || raw.peso || raw.embalagem || ''
+    ).trim();
+    const incomingCategory = String(raw.category || raw.categories || raw.categoria || '').trim();
+    const incomingNotes = String(raw.notes || raw.observacoes || '').trim();
+    const incomingImage = raw.imageUrl ? String(raw.imageUrl).trim() : '';
+    const incomingBestStore = String(raw.bestSefazStore || '').trim();
+    const incomingBestAddr = String(raw.bestSefazAddress || '').trim();
+
+    const priceRes = parseFlexiblePriceValue(
+      raw.price !== undefined
+        ? raw.price
+        : raw.preco !== undefined
+          ? raw.preco
+          : raw.valor !== undefined
+            ? raw.valor
+            : raw.valorUnitario !== undefined
+              ? raw.valorUnitario
+              : raw.unitPrice
+    );
+    const stockRes = parseFlexibleStockQty(
+      raw.stockQty !== undefined
+        ? raw.stockQty
+        : raw.qtd !== undefined
+          ? raw.qtd
+          : raw.estoque !== undefined
+            ? raw.estoque
+            : raw.quantidade
+    );
+    const sefazPriceRes = parseFlexiblePriceValue(raw.lowestSefazPrice);
+    const incomingNormName = normalizeText(incomingName);
+
+    // 1) Tenta casar pelo código de barras (EAN)
+    let matchIdx = -1;
+    if (incomingBar && indexByBarcode.has(incomingBar)) {
+      matchIdx = indexByBarcode.get(incomingBar);
+    }
+
+    // 2) Tenta casar pelo ID (desde que não haja conflito entre dois EANs diferentes)
+    if (matchIdx < 0 && incomingId && indexById.has(incomingId)) {
+      const candidateIdx = indexById.get(incomingId);
+      const existingBar = normalizeBarcode(nextInventory[candidateIdx]?.barcode || '');
+      if (!incomingBar || !existingBar || incomingBar === existingBar) {
+        matchIdx = candidateIdx;
+      }
+    }
+
+    // 3) Tenta casar pelo nome normalizado (quando sem EAN ou quando o existente ainda não tinha EAN)
+    if (matchIdx < 0 && incomingNormName && indexByNormName.has(incomingNormName)) {
+      const candidateIdx = indexByNormName.get(incomingNormName);
+      const existingBar = normalizeBarcode(nextInventory[candidateIdx]?.barcode || '');
+      if (!incomingBar || !existingBar || incomingBar === existingBar) {
+        matchIdx = candidateIdx;
+      }
+    }
+
+    if (matchIdx >= 0) {
+      const existing = nextInventory[matchIdx];
+      const merged = { ...existing };
+      let changed = false;
+
+      if (incomingBar && !normalizeBarcode(existing.barcode || '')) {
+        merged.barcode = incomingBar;
+        changed = true;
+      }
+      if (incomingName && incomingName !== String(existing.name || '').trim()) {
+        merged.name = incomingName;
+        merged.sourceName = existing.sourceName || existing.name || incomingName;
+        merged.nameEditedByUser = true;
+        merged.needsNameReview = false;
+        changed = true;
+      }
+      if (incomingBrand && incomingBrand !== String(existing.brand || '').trim()) {
+        merged.brand = incomingBrand;
+        changed = true;
+      }
+      if (incomingQtyText && incomingQtyText !== String(existing.quantity || '').trim()) {
+        merged.quantity = incomingQtyText;
+        changed = true;
+      }
+      if (incomingCategory && incomingCategory !== String(existing.categories || '').trim()) {
+        merged.categories = incomingCategory;
+        changed = true;
+      }
+      if (incomingNotes && incomingNotes !== String(existing.notes || '').trim()) {
+        merged.notes = incomingNotes;
+        changed = true;
+      }
+      if (incomingImage && incomingImage !== String(existing.imageUrl || '').trim()) {
+        merged.imageUrl = incomingImage;
+        changed = true;
+      }
+      if (priceRes.provided && Number(existing.price ?? 0) !== priceRes.value) {
+        merged.price = priceRes.value;
+        changed = true;
+      }
+      if (stockRes.provided && Number(existing.stockQty ?? 1) !== stockRes.value) {
+        merged.stockQty = stockRes.value;
+        changed = true;
+      }
+      if (
+        sefazPriceRes.provided &&
+        sefazPriceRes.value > 0 &&
+        Number(existing.lowestSefazPrice ?? 0) !== sefazPriceRes.value
+      ) {
+        merged.lowestSefazPrice = sefazPriceRes.value;
+        changed = true;
+      }
+      if (incomingBestStore && incomingBestStore !== String(existing.bestSefazStore || '').trim()) {
+        merged.bestSefazStore = incomingBestStore;
+        changed = true;
+      }
+      if (incomingBestAddr && incomingBestAddr !== String(existing.bestSefazAddress || '').trim()) {
+        merged.bestSefazAddress = incomingBestAddr;
+        changed = true;
+      }
+
+      if (changed) {
+        merged.updatedAt = now;
+        nextInventory[matchIdx] = merged;
+        registerIndex(matchIdx);
+        if (!addedIndices.has(matchIdx) && !updatedIndices.has(matchIdx)) {
+          updatedIndices.add(matchIdx);
+          updated += 1;
+        }
+      } else if (!addedIndices.has(matchIdx) && !updatedIndices.has(matchIdx)) {
+        unchanged += 1;
+      }
+      return;
+    }
+
+    // Novo item (não encontrado na lista atual)
+    const finalName = incomingName || (incomingBar ? `Produto ${incomingBar}` : `Item ${idx + 1}`);
+    const safeId =
+      incomingId && !indexById.has(incomingId)
+        ? incomingId
+        : `inv_${now}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+    const newRecord = {
+      id: safeId,
+      barcode: incomingBar,
+      name: finalName,
+      sourceName: raw.sourceName ? String(raw.sourceName).trim() : finalName,
+      brand: incomingBrand,
+      quantity: incomingQtyText,
+      categories: incomingCategory || 'Mercearia',
+      price: priceRes.provided ? priceRes.value : 0,
+      stockQty: stockRes.provided ? stockRes.value : 1,
+      lowestSefazPrice: sefazPriceRes.provided && sefazPriceRes.value > 0 ? sefazPriceRes.value : null,
+      bestSefazStore: incomingBestStore,
+      bestSefazAddress: incomingBestAddr,
+      imageUrl: incomingImage || null,
+      notes: incomingNotes,
+      createdAt: parseOptionalTimestamp(raw.createdAt, now),
+      updatedAt: parseOptionalTimestamp(raw.updatedAt, now),
+    };
+    const newIdx = nextInventory.length;
+    nextInventory.push(newRecord);
+    registerIndex(newIdx);
+    addedIndices.add(newIdx);
+    added += 1;
+  });
+
+  const changedRecords = [];
+  for (const idx of new Set([...addedIndices, ...updatedIndices])) {
+    if (nextInventory[idx]) changedRecords.push(nextInventory[idx]);
+  }
+
+  return {
+    ok: true,
+    inventory: nextInventory,
+    added,
+    updated,
+    unchanged,
+    invalidSkipped: parsed.invalidSkipped || 0,
+    total: nextInventory.length,
+    changedRecords,
   };
 }

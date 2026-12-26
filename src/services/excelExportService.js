@@ -9,9 +9,83 @@ import * as FileSystem from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import * as XLSX from 'xlsx';
 import { generateDanfePdfBase64 } from './danfePdfService';
-import { serializeInventoryJson } from './inventoryAutoBackupService';
 
 export { generateDanfePdfBase64 };
+
+export const INVENTORY_JSON_SCHEMA = 'boalista.inventory.v1';
+
+function toSafeIso(ts) {
+  const n = Number(ts);
+  if (Number.isFinite(n) && n > 0) {
+    try {
+      return new Date(n).toISOString();
+    } catch (e) {}
+  }
+  if (typeof ts === 'string' && ts.trim()) return ts.trim();
+  return null;
+}
+
+export function buildInventoryJsonPayload(inventory = [], opts = {}) {
+  const list = Array.isArray(inventory) ? inventory : [];
+  const items = list.map((item = {}) => {
+    const price = toNum(item.price);
+    const rawQty = Number(item.stockQty ?? 1);
+    const stockQty = Number.isFinite(rawQty) ? Math.max(0, Math.round(rawQty)) : 0;
+    const totalValue = Number((price * stockQty).toFixed(2));
+    const sefazVal =
+      item.lowestSefazPrice !== null &&
+      item.lowestSefazPrice !== undefined &&
+      item.lowestSefazPrice !== '' &&
+      Number.isFinite(Number(item.lowestSefazPrice)) &&
+      Number(item.lowestSefazPrice) > 0
+        ? Number(Number(item.lowestSefazPrice).toFixed(2))
+        : null;
+    return {
+      id: item.id !== undefined && item.id !== null ? String(item.id) : '',
+      barcode: String(item.barcode || '').trim(),
+      name: String(item.name || '').trim(),
+      brand: String(item.brand || '').trim(),
+      quantity: String(item.quantity || '').trim(),
+      category: String(item.category || item.categories || '').trim(),
+      price,
+      stockQty,
+      totalValue,
+      lowestSefazPrice: sefazVal,
+      bestSefazStore: String(item.bestSefazStore || '').trim(),
+      bestSefazAddress: String(item.bestSefazAddress || '').trim(),
+      imageUrl: item.imageUrl ? String(item.imageUrl).trim() : null,
+      notes: String(item.notes || '').trim(),
+      createdAt: toSafeIso(item.createdAt),
+      updatedAt: toSafeIso(item.updatedAt),
+    };
+  });
+  const nowMs =
+    Number.isFinite(Number(opts.updatedAtMs)) && Number(opts.updatedAtMs) > 0
+      ? Math.round(Number(opts.updatedAtMs))
+      : Date.now();
+  let totalUnits = 0;
+  let totalValue = 0;
+  for (const it of items) {
+    totalUnits += it.stockQty;
+    totalValue += it.totalValue;
+  }
+  return {
+    schema: INVENTORY_JSON_SCHEMA,
+    app: 'BoaLista',
+    updatedAt: new Date(nowMs).toISOString(),
+    updatedAtMs: nowMs,
+    summary: {
+      totalProducts: items.length,
+      totalUnits,
+      totalValue: Number(totalValue.toFixed(2)),
+    },
+    items,
+  };
+}
+
+export function serializeInventoryJson(inventory = [], opts = {}) {
+  return JSON.stringify(buildInventoryJsonPayload(inventory, opts), null, 2);
+}
 
 function toNum(v) {
   if (typeof v === 'string') {

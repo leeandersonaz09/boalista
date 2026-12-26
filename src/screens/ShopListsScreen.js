@@ -32,7 +32,7 @@ const ICON_MAP = {
 };
 
 export default function ShopListsScreen({ navigation }) {
-  useAppDatabase();
+  useAppDatabase(['shoplists', 'prices', 'stores', 'settings']);
   const [createVisible, setCreateVisible] = useState(false);
   const [newName, setNewName] = useState('');
   const [selectedIcon, setSelectedIcon] = useState({ id: 4, name: 'Mensal' });

@@ -21,8 +21,8 @@ import {
 
 const PRECODAHORA_BASE_URL = 'https://precodahora.ba.gov.br';
 const CACHE_STORAGE_KEY = 'BOALISTA_TTL_CACHE_V1';
-const SEFAZ_TIMEOUT_MS = 5500;
-const BARCODE_TIMEOUT_MS = 5500;
+const SEFAZ_TIMEOUT_MS = 4000;
+const BARCODE_TIMEOUT_MS = 3200;
 
 export const METADATA_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 dias
 export const PRICES_TTL_MS = 4 * 60 * 60 * 1000; // 4 horas
@@ -106,6 +106,7 @@ export function buildSearchCacheKey({ eanOrQuery = '', latitude = -12.9714, long
  */
 const memCache = new Map();
 let cacheHydrated = false;
+let cacheFlushTimer = null;
 
 async function hydrateCacheFromStorage() {
   if (cacheHydrated) return;
@@ -145,6 +146,14 @@ async function flushCacheToStorage() {
   }
 }
 
+function scheduleCacheFlush() {
+  if (cacheFlushTimer) clearTimeout(cacheFlushTimer);
+  cacheFlushTimer = setTimeout(() => {
+    cacheFlushTimer = null;
+    flushCacheToStorage();
+  }, 400);
+}
+
 export const LocalCacheManager = {
   async get(key, now = Date.now()) {
     await hydrateCacheFromStorage();
@@ -164,7 +173,8 @@ export const LocalCacheManager = {
       createdAt: now,
       expiresAt: now + ttlMs,
     });
-    await flushCacheToStorage();
+    // Persiste em background sem bloquear a resposta do scanner
+    scheduleCacheFlush();
   },
 
   async prune(now = Date.now()) {
@@ -780,10 +790,19 @@ export async function lookupBarcodeMultiSource(
   }
 
   const metaCacheKey = `CACHE_META_EAN_V2_${barcode}`;
-  const [cachedMeta, sefazRes] = await Promise.all([
-    useCache ? LocalCacheManager.get(metaCacheKey) : Promise.resolve(null),
-    searchSefazBaPrecoDaHora({ ean: barcode, userLocation, useCache }),
-  ]);
+  const cachedMeta = useCache ? await LocalCacheManager.get(metaCacheKey) : null;
+
+  // Dispara SEFAZ-BA e fontes rápidas BR (Cosmos + OpenFoodFacts) EM PARALELO desde t=0
+  // (antes esperava SEFAZ terminar para só então chamar 5 APIs lentas em série!)
+  const sefazPromise = searchSefazBaPrecoDaHora({ ean: barcode, userLocation, useCache });
+  const fastMetaPromise = cachedMeta
+    ? Promise.resolve([null, null])
+    : Promise.allSettled([
+        fetchCosmosProduct(barcode),
+        fetchOpenFactsProduct(barcode, 'world.openfoodfacts.org'),
+      ]);
+
+  const [sefazRes, fastMetaSettled] = await Promise.all([sefazPromise, fastMetaPromise]);
 
   let meta = cachedMeta;
   const sourcesUsed = [];
@@ -793,13 +812,7 @@ export async function lookupBarcodeMultiSource(
   }
 
   if (!meta) {
-    const [cosmosRes, offRes, obfRes, monsterRes, upcRes] = await Promise.allSettled([
-      fetchCosmosProduct(barcode),
-      fetchOpenFactsProduct(barcode, 'world.openfoodfacts.org'),
-      fetchOpenFactsProduct(barcode, 'world.openbeautyfacts.org'),
-      fetchBarcodeMonsterProduct(barcode),
-      fetchUpcItemDbProduct(barcode),
-    ]);
+    const [cosmosRes, offRes] = fastMetaSettled || [];
 
     const nameCandidates = [];
     let bestBrand = '';
@@ -808,7 +821,7 @@ export async function lookupBarcodeMultiSource(
     let bestCat = '';
 
     // 1. Cosmos Bluesoft (base brasileira mais completa quando acessível)
-    if (cosmosRes.status === 'fulfilled' && cosmosRes.value?.name) {
+    if (cosmosRes?.status === 'fulfilled' && cosmosRes.value?.name) {
       nameCandidates.push({ name: cosmosRes.value.name, source: 'cosmos' });
       bestBrand = cleanBrandLabel(cosmosRes.value.brand);
       bestImage = cosmosRes.value.imageUrl || '';
@@ -847,22 +860,40 @@ export async function lookupBarcodeMultiSource(
       }
     }
 
-    // 5. OpenFoodFacts / OpenBeautyFacts / BarcodeMonster / UPCItemDB
-    const fallbacks = [
-      { label: 'OpenFoodFacts', source: 'openfoodfacts', res: offRes },
-      { label: 'OpenBeautyFacts', source: 'openbeautyfacts', res: obfRes },
-      { label: 'BarcodeMonster', source: 'barcodemonster', res: monsterRes },
-      { label: 'UPCItemDB', source: 'upcitemdb', res: upcRes },
-    ];
-    for (const f of fallbacks) {
-      if (f.res.status === 'fulfilled' && f.res.value?.name) {
-        const p = f.res.value;
-        sourcesUsed.push(f.label);
-        nameCandidates.push({ name: p.name, source: f.source });
-        if (!bestBrand && p.brand) bestBrand = cleanBrandLabel(p.brand);
-        if (!bestImage && p.imageUrl) bestImage = p.imageUrl;
-        if (!bestQty && p.quantity) bestQty = extractQuantityFromText(p.quantity);
-        if (!bestCat && p.categories) bestCat = cleanCategoryLabel(p.categories);
+    // 5. OpenFoodFacts (já consultado em paralelo)
+    if (offRes?.status === 'fulfilled' && offRes.value?.name) {
+      const p = offRes.value;
+      sourcesUsed.push('OpenFoodFacts');
+      nameCandidates.push({ name: p.name, source: 'openfoodfacts' });
+      if (!bestBrand && p.brand) bestBrand = cleanBrandLabel(p.brand);
+      if (!bestImage && p.imageUrl) bestImage = p.imageUrl;
+      if (!bestQty && p.quantity) bestQty = extractQuantityFromText(p.quantity);
+      if (!bestCat && p.categories) bestCat = cleanCategoryLabel(p.categories);
+    }
+
+    // 6. Fontes internacionais lentas (OpenBeautyFacts / BarcodeMonster / UPCItemDB):
+    //    SÓ consulta se nenhuma das fontes brasileiras/rápidas retornou um nome!
+    if (nameCandidates.length === 0) {
+      const [obfRes, monsterRes, upcRes] = await Promise.allSettled([
+        fetchOpenFactsProduct(barcode, 'world.openbeautyfacts.org'),
+        fetchBarcodeMonsterProduct(barcode),
+        fetchUpcItemDbProduct(barcode),
+      ]);
+      const slowFallbacks = [
+        { label: 'OpenBeautyFacts', source: 'openbeautyfacts', res: obfRes },
+        { label: 'BarcodeMonster', source: 'barcodemonster', res: monsterRes },
+        { label: 'UPCItemDB', source: 'upcitemdb', res: upcRes },
+      ];
+      for (const f of slowFallbacks) {
+        if (f.res.status === 'fulfilled' && f.res.value?.name) {
+          const p = f.res.value;
+          sourcesUsed.push(f.label);
+          nameCandidates.push({ name: p.name, source: f.source });
+          if (!bestBrand && p.brand) bestBrand = cleanBrandLabel(p.brand);
+          if (!bestImage && p.imageUrl) bestImage = p.imageUrl;
+          if (!bestQty && p.quantity) bestQty = extractQuantityFromText(p.quantity);
+          if (!bestCat && p.categories) bestCat = cleanCategoryLabel(p.categories);
+        }
       }
     }
 

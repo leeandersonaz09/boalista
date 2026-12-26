@@ -14,6 +14,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { useIsFocused } from '@react-navigation/native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as Haptics from 'expo-haptics';
 import { colors, radius, shadows } from '../theme/colors';
@@ -28,7 +29,8 @@ import BarcodeGraphic from '../components/BarcodeGraphic';
 import ProductIcon from '../components/ProductIcon';
 
 export default function ScannerScreen({ navigation, route }) {
-  useAppDatabase();
+  useAppDatabase(['scanHistory', 'customProducts', 'settings']);
+  const isFocused = useIsFocused();
   const initialTab = route?.params?.initialTab || (Platform.OS === 'web' ? 'type' : 'camera');
   const [activeTab, setActiveTab] = useState(initialTab); // 'camera' | 'type' | 'search' | 'history'
   const [torch, setTorch] = useState(false);
@@ -484,15 +486,18 @@ export default function ScannerScreen({ navigation, route }) {
             </View>
           ) : (
             <View style={styles.cameraBox}>
-              <CameraView
-                style={StyleSheet.absoluteFillObject}
-                facing="back"
-                enableTorch={torch}
-                barcodeScannerSettings={{
-                  barcodeTypes: ['ean13', 'ean8', 'upc_a', 'upc_e', 'code128'],
-                }}
-                onBarcodeScanned={scannedLock ? undefined : handleBarCodeScanned}
-              />
+              {isFocused && activeTab === 'camera' && !registerModalVisible && !notFoundCode ? (
+                <CameraView
+                  style={StyleSheet.absoluteFillObject}
+                  facing="back"
+                  enableTorch={torch && isFocused}
+                  active={isFocused && !scannedLock}
+                  barcodeScannerSettings={{
+                    barcodeTypes: ['ean13', 'ean8', 'upc_a', 'upc_e', 'code128'],
+                  }}
+                  onBarcodeScanned={scannedLock ? undefined : handleBarCodeScanned}
+                />
+              ) : null}
               <View style={styles.scanOverlay}>
                 <View style={styles.reticle}>
                   <View style={styles.laserLine} />

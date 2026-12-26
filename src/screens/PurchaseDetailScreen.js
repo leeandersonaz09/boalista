@@ -60,6 +60,24 @@ export default function PurchaseDetailScreen({ route, navigation }) {
     );
   };
 
+  const handleDeletePurchase = () => {
+    Alert.alert(
+      'Apagar Compra',
+      `Deseja remover "${purchase.name}" do histórico de compras?\n\nEssa ação não pode ser desfeita.`,
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Apagar',
+          style: 'destructive',
+          onPress: async () => {
+            await databaseService.deletePurchase(purchase.id);
+            navigation.goBack();
+          },
+        },
+      ]
+    );
+  };
+
   return (
     <SafeAreaView style={styles.container} edges={['top']}>
       <View style={styles.header}>
@@ -79,6 +97,12 @@ export default function PurchaseDetailScreen({ route, navigation }) {
             <Ionicons name="add" size={22} color={colors.primaryDark} />
           </TouchableOpacity>
         )}
+        <TouchableOpacity
+          style={[styles.addHeaderBtn, { backgroundColor: '#FEE2E2' }]}
+          onPress={handleDeletePurchase}
+        >
+          <Ionicons name="trash-outline" size={19} color={colors.red} />
+        </TouchableOpacity>
       </View>
 
       {/* Barra Resumo do Carrinho */}

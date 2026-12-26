@@ -309,7 +309,7 @@ function parseMoneyInput(str) {
 }
 
 export default function InvoicesScreen() {
-  const { state } = useAppDatabase();
+  const { state } = useAppDatabase(['invoices', 'settings']);
   const insets = useSafeAreaInsets();
   const modalBottomPad = Math.max(22, insets.bottom + 14);
   const userLoc = state.settings?.userLocation || null;
@@ -328,6 +328,8 @@ export default function InvoicesScreen() {
 
   const [formVisible, setFormVisible] = useState(false);
   const [draft, setDraft] = useState(() => emptyDraft(userLoc));
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
   const [newItemName, setNewItemName] = useState('');
   const [newItemQty, setNewItemQty] = useState('1');
   const [newItemPrice, setNewItemPrice] = useState('');
@@ -354,12 +356,18 @@ export default function InvoicesScreen() {
 
   // Importação por Foto da Nota (OCR offline Google ML Kit)
   const ocrCameraRef = useRef(null);
+  const ocrModalTimerRef = useRef(null);
+  const ocrReturnToFormRef = useRef(false);
   const [ocrModalVisible, setOcrModalVisible] = useState(false);
   const [ocrStep, setOcrStep] = useState('choose'); // 'choose' | 'camera' | 'review'
   const [ocrProcessing, setOcrProcessing] = useState(false);
   const [ocrPhotoUri, setOcrPhotoUri] = useState('');
   const [ocrPhotosCount, setOcrPhotosCount] = useState(0);
+  const ocrPhotosCountRef = useRef(0);
+  ocrPhotosCountRef.current = ocrPhotosCount;
   const [ocrDraftData, setOcrDraftData] = useState(null);
+  const ocrDraftRef = useRef(null);
+  ocrDraftRef.current = ocrDraftData;
   const [ocrRawTextVisible, setOcrRawTextVisible] = useState(false);
   const [ocrTorch, setOcrTorch] = useState(false);
   const [ocrTargetMode, setOcrTargetMode] = useState('new'); // 'new' | 'merge_draft'
@@ -369,6 +377,7 @@ export default function InvoicesScreen() {
     return () => {
       if (qrBufferTimerRef.current) clearTimeout(qrBufferTimerRef.current);
       if (hiddenWebTimerRef.current) clearTimeout(hiddenWebTimerRef.current);
+      if (ocrModalTimerRef.current) clearTimeout(ocrModalTimerRef.current);
     };
   }, []);
 
@@ -470,17 +479,64 @@ export default function InvoicesScreen() {
     }
   };
 
-  const openPhotoOcrModal = (targetMode = 'new') => {
+  const openPhotoOcrModal = (targetMode = 'new', sourceInvoice = null) => {
+    if (ocrModalTimerRef.current) {
+      clearTimeout(ocrModalTimerRef.current);
+      ocrModalTimerRef.current = null;
+    }
+    if (sourceInvoice) {
+      const prepared = draftFromInvoice(sourceInvoice);
+      draftRef.current = prepared;
+      setDraft(prepared);
+    }
+    const hadOtherModalOpen = Boolean(
+      formVisible || scannerVisible || sefazModalVisible || detailInvoice
+    );
+    ocrReturnToFormRef.current = targetMode === 'merge_draft';
+    setScannerVisible(false);
+    setSefazModalVisible(false);
+    setFormVisible(false);
+    if (sourceInvoice) setDetailInvoice(null);
+
     setOcrTargetMode(targetMode);
     setOcrStep('choose');
     setOcrProcessing(false);
     setOcrPhotoUri('');
     setOcrPhotosCount(0);
+    ocrPhotosCountRef.current = 0;
     setOcrDraftData(null);
+    ocrDraftRef.current = null;
     setOcrRawTextVisible(false);
     setOcrTorch(false);
     setOcrWebText('');
-    setOcrModalVisible(true);
+
+    if (hadOtherModalOpen && Platform.OS !== 'web') {
+      ocrModalTimerRef.current = setTimeout(() => {
+        ocrModalTimerRef.current = null;
+        setOcrModalVisible(true);
+      }, 140);
+    } else {
+      setOcrModalVisible(true);
+    }
+  };
+
+  const closePhotoOcrModal = () => {
+    if (ocrModalTimerRef.current) {
+      clearTimeout(ocrModalTimerRef.current);
+      ocrModalTimerRef.current = null;
+    }
+    setOcrModalVisible(false);
+    if (ocrReturnToFormRef.current) {
+      ocrReturnToFormRef.current = false;
+      if (Platform.OS !== 'web') {
+        ocrModalTimerRef.current = setTimeout(() => {
+          ocrModalTimerRef.current = null;
+          setFormVisible(true);
+        }, 140);
+      } else {
+        setFormVisible(true);
+      }
+    }
   };
 
   const openOcrCamera = async () => {
@@ -506,7 +562,7 @@ export default function InvoicesScreen() {
     try {
       const res = await recognizeInvoiceImageUri(uri);
       if (!res.ok) {
-        if (!appendMode && !ocrDraftData) {
+        if (!appendMode && !ocrDraftRef.current) {
           setOcrStep('choose');
         }
         Alert.alert('OCR da Foto', res.error || 'Não foi possível ler os dados dessa foto.');
@@ -517,11 +573,13 @@ export default function InvoicesScreen() {
         await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       } catch (e) {}
 
+      const nextCount = appendMode ? ocrPhotosCountRef.current + 1 : 1;
       setOcrDraftData((prev) => {
+        let nextData;
         if (appendMode && prev) {
           const mergedItems = mergeOcrItems(prev.items, p.items);
           const mergedSum = mergedItems.reduce((acc, it) => acc + (Number(it.total) || 0), 0);
-          return {
+          nextData = {
             ...prev,
             storeName: prev.storeName || p.storeName,
             cnpj: prev.cnpj || p.cnpj,
@@ -536,18 +594,22 @@ export default function InvoicesScreen() {
             totalValue: prev.totalValue > 0 ? prev.totalValue : p.totalValue > 0 ? p.totalValue : Number(mergedSum.toFixed(2)),
             items: mergedItems,
             itemsCount: mergedItems.length,
-            rawText: `${prev.rawText || ''}\n--- FOTO ${ocrPhotosCount + 1} ---\n${p.rawText || ''}`.trim(),
+            rawText: `${prev.rawText || ''}\n--- FOTO ${nextCount} ---\n${p.rawText || ''}`.trim(),
+          };
+        } else {
+          nextData = {
+            ...p,
+            items: Array.isArray(p.items) ? p.items : [],
+            itemsCount: Array.isArray(p.items) ? p.items.length : 0,
           };
         }
-        return {
-          ...p,
-          items: Array.isArray(p.items) ? p.items : [],
-          itemsCount: Array.isArray(p.items) ? p.items.length : 0,
-        };
+        ocrDraftRef.current = nextData;
+        return nextData;
       });
-      setOcrPhotosCount((c) => (appendMode ? c + 1 : 1));
+      ocrPhotosCountRef.current = nextCount;
+      setOcrPhotosCount(nextCount);
     } catch (e) {
-      if (!appendMode && !ocrDraftData) setOcrStep('choose');
+      if (!appendMode && !ocrDraftRef.current) setOcrStep('choose');
       Alert.alert('Erro no OCR', e?.message || 'Não foi possível processar a imagem.');
     } finally {
       setOcrProcessing(false);
@@ -582,7 +644,7 @@ export default function InvoicesScreen() {
         skipProcessing: false,
       });
       if (photo?.uri) {
-        await runOcrOnUri(photo.uri, ocrPhotosCount > 0 && Boolean(ocrDraftData));
+        await runOcrOnUri(photo.uri, ocrPhotosCountRef.current > 0 && Boolean(ocrDraftRef.current));
       } else {
         setOcrProcessing(false);
       }
@@ -592,49 +654,48 @@ export default function InvoicesScreen() {
     }
   };
 
-  const handleApplyOcrToDraft = async () => {
-    if (!ocrDraftData) return;
-    const ocr = ocrDraftData;
+  const commitOcrToInvoice = async (ocr, { saveImmediately = false } = {}) => {
     const ocrItems = Array.isArray(ocr.items) ? ocr.items : [];
     const itemsSum = ocrItems.reduce((acc, it) => acc + (Number(it.total) || 0), 0);
     const ocrTotal = Number(ocr.totalValue) > 0 ? Number(ocr.totalValue) : Number(itemsSum.toFixed(2));
+    const photosUsed = Math.max(1, ocrPhotosCountRef.current || ocrPhotosCount || 1);
 
-    setOcrModalVisible(false);
-
+    let nextDraft;
     if (ocrTargetMode === 'merge_draft') {
-      setDraft((prev) => {
-        const mergedItems = mergeOcrItems(prev.items || [], ocrItems);
-        const prevTot = parseMoneyInput(prev.totalStr);
-        const nextTotal = prevTot > 0 ? prevTot : ocrTotal > 0 ? ocrTotal : mergedItems.reduce((a, it) => a + (Number(it.total) || 0), 0);
-        const prevDisc = parseMoneyInput(prev.discountStr);
-        const nextDisc = prevDisc > 0 ? prevDisc : Number(ocr.discountValue) || 0;
-        const resolvedStore =
-          prev.storeName && !/^CNPJ\s+/i.test(prev.storeName)
-            ? prev.storeName
-            : ocr.storeName || prev.storeName;
-        return {
-          ...prev,
-          storeName: resolvedStore,
-          groupId: prev.groupId && prev.groupId !== 'outras' ? prev.groupId : inferStoreGroupId(resolvedStore),
-          cnpj: prev.cnpj || ocr.cnpj || '',
-          accessKey: prev.accessKey || ocr.accessKey || '',
-          model: prev.model || ocr.model || 'NF-e',
-          number: prev.number || ocr.number || '',
-          series: prev.series || ocr.series || '1',
-          issueDate: prev.issueDate || ocr.issueDate || '',
-          issueTime: prev.issueTime || ocr.issueTime || '',
-          paymentMethod: prev.paymentMethod || ocr.paymentMethod || 'Pix',
-          discountStr: nextDisc > 0 ? nextDisc.toFixed(2).replace('.', ',') : prev.discountStr,
-          totalStr: nextTotal > 0 ? nextTotal.toFixed(2).replace('.', ',') : prev.totalStr,
-          items: mergedItems,
-          itemsCountStr: String(mergedItems.length),
-          sourceStatus: 'ocr_photo',
-          notes: prev.notes || `Itens importados via foto (OCR) em ${ocrPhotosCount} imagem(ns).`,
-        };
-      });
+      const prev = draftRef.current || emptyDraft(userLoc);
+      const mergedItems = mergeOcrItems(prev.items || [], ocrItems);
+      const mergedItemsSum = mergedItems.reduce((a, it) => a + (Number(it.total) || 0), 0);
+      const prevTot = parseMoneyInput(prev.totalStr);
+      const nextTotal =
+        prevTot > 0 ? prevTot : ocrTotal > 0 ? ocrTotal : Number(mergedItemsSum.toFixed(2));
+      const prevDisc = parseMoneyInput(prev.discountStr);
+      const nextDisc = prevDisc > 0 ? prevDisc : Number(ocr.discountValue) || 0;
+      const resolvedStore =
+        prev.storeName && !/^CNPJ\s+/i.test(prev.storeName)
+          ? prev.storeName
+          : ocr.storeName || prev.storeName || (ocr.cnpj ? `CNPJ ${ocr.cnpj}` : 'Nota via Foto');
+      nextDraft = {
+        ...prev,
+        storeName: resolvedStore,
+        groupId: prev.groupId && prev.groupId !== 'outras' ? prev.groupId : inferStoreGroupId(resolvedStore),
+        cnpj: prev.cnpj || ocr.cnpj || '',
+        accessKey: prev.accessKey || ocr.accessKey || '',
+        model: prev.model || ocr.model || 'NF-e',
+        number: prev.number || ocr.number || '',
+        series: prev.series || ocr.series || '1',
+        issueDate: prev.issueDate || ocr.issueDate || '',
+        issueTime: prev.issueTime || ocr.issueTime || '',
+        paymentMethod: prev.paymentMethod || ocr.paymentMethod || 'Pix',
+        discountStr: nextDisc > 0 ? nextDisc.toFixed(2).replace('.', ',') : prev.discountStr,
+        totalStr: nextTotal > 0 ? nextTotal.toFixed(2).replace('.', ',') : prev.totalStr,
+        items: mergedItems,
+        itemsCountStr: String(mergedItems.length),
+        sourceStatus: 'ocr_photo',
+        notes: prev.notes || `Itens importados via foto (OCR) em ${photosUsed} imagem(ns).`,
+      };
     } else {
       const store = ocr.storeName || (ocr.cnpj ? `CNPJ ${ocr.cnpj}` : 'Nota via Foto');
-      const nextDraft = draftFromInvoice({
+      nextDraft = draftFromInvoice({
         accessKey: ocr.accessKey || '',
         model: ocr.model || 'NF-e',
         number: ocr.number || '',
@@ -653,19 +714,93 @@ export default function InvoicesScreen() {
         items: ocrItems,
         itemsCount: ocrItems.length,
         sourceStatus: 'ocr_photo',
-        notes: `Importado via foto (OCR) em ${ocrPhotosCount} imagem(ns). Confira nomes e valores.`,
+        notes: `Importado via foto (OCR) em ${photosUsed} imagem(ns). Confira nomes e valores.`,
       });
-      setDraft(nextDraft);
     }
 
-    setFormVisible(true);
+    // Se já é uma nota salva (tem id) ou o usuário escolheu salvar diretamente, já persiste no banco!
+    const shouldAutoPersist = Boolean(saveImmediately || nextDraft.id);
+    let savedRecord = null;
+    if (shouldAutoPersist) {
+      const finalStore = String(nextDraft.storeName || '').trim() || 'Nota via Foto';
+      const totalVal = parseMoneyInput(nextDraft.totalStr);
+      const discVal = parseMoneyInput(nextDraft.discountStr);
+      const countVal = Math.max(
+        nextDraft.items?.length || 0,
+        parseInt(nextDraft.itemsCountStr, 10) || 0
+      );
+      const grp =
+        nextDraft.groupId && nextDraft.groupId !== 'outras'
+          ? nextDraft.groupId
+          : inferStoreGroupId(finalStore);
+      const saved = await databaseService.saveInvoice({
+        ...nextDraft,
+        storeName: finalStore,
+        groupId: grp,
+        totalValue: totalVal,
+        subtotalValue: Number((totalVal + discVal).toFixed(2)),
+        discountValue: discVal,
+        itemsCount: countVal,
+      });
+      savedRecord = saved.record;
+      nextDraft = draftFromInvoice(savedRecord);
+    }
+
+    draftRef.current = nextDraft;
+    setDraft(nextDraft);
+    ocrReturnToFormRef.current = false;
+    setOcrModalVisible(false);
+
+    const openReviewModal = () => {
+      if (saveImmediately && savedRecord) {
+        setDetailInvoice(savedRecord);
+      } else {
+        setFormVisible(true);
+      }
+      const totalApplied = nextDraft.items?.length || 0;
+      const valApplied = parseMoneyInput(nextDraft.totalStr);
+      Alert.alert(
+        shouldAutoPersist ? 'Itens Importados na Nota' : 'Foto aplicada na nota',
+        shouldAutoPersist
+          ? `${totalApplied} item(ns) salvo(s) na nota • Total: ${formatCurrencyBRL(valApplied)}`
+          : `${totalApplied} item(ns) • Total: ${formatCurrencyBRL(valApplied)}\n\nRevise rapidamente e toque em "Salvar Nota na Lista".`
+      );
+    };
+
     try {
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     } catch (e) {}
-    Alert.alert(
-      'Foto aplicada na nota',
-      `${ocrItems.length} item(ns) • Total: ${formatCurrencyBRL(ocrTotal)}\n\nRevise rapidamente antes de salvar.`
-    );
+
+    if (Platform.OS !== 'web') {
+      if (ocrModalTimerRef.current) clearTimeout(ocrModalTimerRef.current);
+      ocrModalTimerRef.current = setTimeout(() => {
+        ocrModalTimerRef.current = null;
+        openReviewModal();
+      }, 160);
+    } else {
+      openReviewModal();
+    }
+  };
+
+  const handleApplyOcrToDraft = async (opts = {}) => {
+    const ocr = ocrDraftRef.current || ocrDraftData;
+    if (!ocr) return;
+    const ocrItems = Array.isArray(ocr.items) ? ocr.items : [];
+    if (ocrItems.length === 0) {
+      Alert.alert(
+        'Nenhum item separado nesta foto',
+        'O OCR leu o texto da nota, mas não conseguiu separar linhas de produtos.\n\nVocê pode tirar outra foto mais próxima da tabela de itens ou aplicar apenas o cabeçalho/total na nota.',
+        [
+          { text: 'Tirar Outra Foto', style: 'cancel' },
+          {
+            text: 'Aplicar Mesmo Assim',
+            onPress: () => commitOcrToInvoice(ocr, opts),
+          },
+        ]
+      );
+      return;
+    }
+    await commitOcrToInvoice(ocr, opts);
   };
 
   const handleSefazModalMessage = async (ev) => {
@@ -1334,15 +1469,18 @@ export default function InvoicesScreen() {
                   </View>
                 ) : (
                   <View style={styles.camPreview}>
-                    <CameraView
-                      style={StyleSheet.absoluteFillObject}
-                      facing="back"
-                      enableTorch={torch}
-                      barcodeScannerSettings={{
-                        barcodeTypes: ['qr', 'code128', 'itf14', 'pdf417'],
-                      }}
-                      onBarcodeScanned={scanLock ? undefined : handleCameraScanned}
-                    />
+                    {scannerVisible && !enriching && (
+                      <CameraView
+                        style={StyleSheet.absoluteFillObject}
+                        facing="back"
+                        enableTorch={torch && scannerVisible && !enriching}
+                        active={scannerVisible && !enriching}
+                        barcodeScannerSettings={{
+                          barcodeTypes: ['qr', 'code128', 'itf14', 'pdf417'],
+                        }}
+                        onBarcodeScanned={scanLock ? undefined : handleCameraScanned}
+                      />
+                    )}
                     <View style={styles.camReticleWrap}>
                       <View style={styles.camReticle} />
                       <Text style={styles.camHint}>
@@ -1444,7 +1582,7 @@ export default function InvoicesScreen() {
                   {draft.sourceStatus === 'sefaz_ok'
                     ? 'Dados e itens reais extraídos diretamente do portal SEFAZ.'
                     : draft.sourceStatus === 'ocr_photo'
-                      ? 'Itens lidos pela foto da nota (OCR offline). Confira nomes, quantidades e valor total antes de salvar.'
+                      ? `Itens lidos pela foto da nota (${draft.items?.length || 0} item(ns) no rascunho). Confira nomes, quantidades e valor total antes de salvar.`
                       : draft.sourceStatus === 'sefaz_captcha'
                       ? 'A SEFAZ exigiu CAPTCHA. Toque em "Consultar na SEFAZ e Importar Itens" para confirmar e importar os itens reais.'
                       : draft.sourceStatus === 'sefaz_error'
@@ -1885,6 +2023,14 @@ export default function InvoicesScreen() {
                     <Text style={styles.detailActionSecText}>Editar</Text>
                   </TouchableOpacity>
 
+                  <TouchableOpacity
+                    style={styles.detailActionSec}
+                    onPress={() => openPhotoOcrModal('merge_draft', detailInvoice)}
+                  >
+                    <Ionicons name="camera-outline" size={15} color="#6D28D9" />
+                    <Text style={[styles.detailActionSecText, { color: '#6D28D9' }]}>Foto (OCR)</Text>
+                  </TouchableOpacity>
+
                   {(detailInvoice.qrUrl || detailInvoice.accessKey) && !detailInvoice.items?.length ? (
                     <TouchableOpacity
                       style={styles.detailActionSec}
@@ -2111,16 +2257,17 @@ export default function InvoicesScreen() {
       <Modal
         visible={ocrModalVisible}
         animationType="slide"
-        onRequestClose={() => setOcrModalVisible(false)}
+        onRequestClose={closePhotoOcrModal}
       >
         <SafeAreaView style={{ flex: 1, backgroundColor: ocrStep === 'camera' ? '#000' : colors.white }} edges={['top', 'bottom']}>
-          {ocrStep === 'camera' && Platform.OS !== 'web' ? (
+          {ocrModalVisible && ocrStep === 'camera' && Platform.OS !== 'web' ? (
             <View style={{ flex: 1, backgroundColor: '#000' }}>
               <CameraView
                 ref={ocrCameraRef}
                 style={StyleSheet.absoluteFillObject}
                 facing="back"
-                enableTorch={ocrTorch}
+                enableTorch={ocrTorch && ocrModalVisible}
+                active={ocrModalVisible && ocrStep === 'camera' && !ocrProcessing}
               />
               <View style={styles.ocrCamTopBar}>
                 <TouchableOpacity
@@ -2139,7 +2286,7 @@ export default function InvoicesScreen() {
                   </TouchableOpacity>
                   <TouchableOpacity
                     style={styles.ocrCamIconBtn}
-                    onPress={() => setOcrModalVisible(false)}
+                    onPress={closePhotoOcrModal}
                   >
                     <Ionicons name="close" size={22} color={colors.white} />
                   </TouchableOpacity>
@@ -2180,7 +2327,7 @@ export default function InvoicesScreen() {
                 </View>
                 <TouchableOpacity
                   style={{ padding: 6 }}
-                  onPress={() => setOcrModalVisible(false)}
+                  onPress={closePhotoOcrModal}
                 >
                   <Ionicons name="close" size={24} color={colors.textPrimary} />
                 </TouchableOpacity>
@@ -2241,6 +2388,8 @@ export default function InvoicesScreen() {
                             Alert.alert('Texto vazio', 'Cole um texto com loja, valor ou itens.');
                             return;
                           }
+                          ocrDraftRef.current = parsed;
+                          ocrPhotosCountRef.current = 1;
                           setOcrDraftData(parsed);
                           setOcrPhotosCount(1);
                           setOcrStep('review');
@@ -2373,10 +2522,14 @@ export default function InvoicesScreen() {
                         </TouchableOpacity>
                         <TouchableOpacity
                           style={[styles.sefazModalPrimBtn, { backgroundColor: '#6D28D9' }]}
-                          onPress={handleApplyOcrToDraft}
+                          onPress={() => handleApplyOcrToDraft({ saveImmediately: false })}
                         >
                           <Ionicons name="checkmark-circle" size={17} color={colors.white} />
-                          <Text style={styles.sefazModalPrimText}>Aplicar na Nota</Text>
+                          <Text style={styles.sefazModalPrimText}>
+                            {ocrTargetMode === 'merge_draft' && draftRef.current?.id
+                              ? 'Importar e Salvar'
+                              : 'Aplicar na Nota'}
+                          </Text>
                         </TouchableOpacity>
                       </View>
                     </>

@@ -82,6 +82,9 @@ const {
   upsertInventoryItemSafely,
   findUnbarcodedInventoryMatch,
   syncCatalogAndListsWithInventoryItem,
+  removeInventoryItemsByIds,
+  parseInventoryJsonPayload,
+  mergeImportedInventoryItems,
   enrichStore,
   getAvailableCities,
 } = loadSrcModule('src/services/catalogEngine.js');
@@ -1601,21 +1604,14 @@ assert.equal(parsedMasked.itemsCount, 3);
 assert.equal(parsedMasked.items.length, 0, 'Itens mascarados A.../B... não devem ser salvos como nomes de produto');
 
 // -----------------------------------------------------------------------------
-// Teste 22: Espelhamento JSON Automático do Estoque (boalista.inventory.v1 + SAF)
+// Teste 22: Exportação JSON avulsa do Estoque (boalista.inventory.v1)
 // -----------------------------------------------------------------------------
 const {
   INVENTORY_JSON_SCHEMA,
-  DEFAULT_INVENTORY_JSON_FILENAME,
-  extractFriendlySafFolderLabel,
   buildInventoryJsonPayload,
   serializeInventoryJson,
-  parseInventoryJsonPayload,
-  findMatchingSafFileUris,
-  writeInventoryJsonToSafDirectory,
-  readInventoryJsonFromSafDirectory,
-} = loadSrcModule('src/services/inventoryAutoBackupService.js');
+} = loadSrcModule('src/services/excelExportService.js');
 
-// 22A: Schema e cálculos de resumo
 const sampleInvForJson = [
   {
     id: 'inv_1',
@@ -1679,95 +1675,180 @@ assert.equal(jsonPayload.items[3].imageUrl, null);
 const serializedJson = serializeInventoryJson(sampleInvForJson, { updatedAtMs: 1734860500000 });
 assert.equal(JSON.parse(serializedJson).summary.totalProducts, 4);
 
-// 22B: Rótulo amigável da URI SAF
-assert.equal(
-  extractFriendlySafFolderLabel(
-    'content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FBoaLista'
-  ),
-  'Documents/BoaLista'
+// -----------------------------------------------------------------------------
+// Teste 23: Exclusão em lote no estoque (itens selecionados e selecionar todos)
+// -----------------------------------------------------------------------------
+const bulkPartial = removeInventoryItemsByIds(sampleInvForJson, ['inv_2', 'inv_4']);
+assert.equal(bulkPartial.deletedCount, 2);
+assert.equal(bulkPartial.remainingCount, 2);
+assert.deepEqual(
+  bulkPartial.inventory.map((i) => i.id),
+  ['inv_1', 'inv_3']
 );
-assert.equal(
-  extractFriendlySafFolderLabel(
-    'content://com.android.externalstorage.documents/tree/primary%3ADownload%2FBackups%2FEstoque'
-  ),
-  'Download/Backups/Estoque'
+const bulkAll = removeInventoryItemsByIds(
+  sampleInvForJson,
+  sampleInvForJson.map((i) => i.id)
 );
-assert.equal(
-  extractFriendlySafFolderLabel(
-    'content://com.android.externalstorage.documents/tree/1234-5678%3ABoaLista'
-  ),
-  'Cartão SD/BoaLista'
-);
+assert.equal(bulkAll.deletedCount, 4);
+assert.equal(bulkAll.remainingCount, 0);
+assert.equal(bulkAll.inventory.length, 0);
+const bulkEmpty = removeInventoryItemsByIds(sampleInvForJson, []);
+assert.equal(bulkEmpty.deletedCount, 0);
+assert.equal(bulkEmpty.remainingCount, 4);
 
-// 22C: Mock SAF reproduzindo bug de não-truncamento ("w") e sufixo (1) do Android
-const safTreeUri = 'content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FBoaLista';
-const safFiles = new Map();
-const mockSaf = {
-  async readDirectoryAsync(dirUri) {
-    assert.equal(dirUri, safTreeUri);
-    return Array.from(safFiles.keys());
+// -----------------------------------------------------------------------------
+// Teste 24: Importação inteligente de estoque em JSON (atualiza sem duplicar)
+// -----------------------------------------------------------------------------
+const existingForImport = [
+  {
+    id: 'inv_1',
+    barcode: '7894900011517',
+    name: 'COCA COLA 2L',
+    sourceName: 'COCA COLA 2L',
+    brand: 'Coca-Cola',
+    quantity: '2L',
+    categories: 'Bebidas',
+    price: 8.5,
+    stockQty: 3,
+    createdAt: 1700000000000,
+    updatedAt: 1700000000000,
   },
-  async deleteAsync(fileUri) {
-    safFiles.delete(fileUri);
+  {
+    id: 'inv_2',
+    barcode: '',
+    name: 'Açúcar Cristal 1kg',
+    sourceName: 'Açúcar Cristal 1kg',
+    brand: '',
+    quantity: '1kg',
+    categories: 'Mercearia',
+    price: 4.5,
+    stockQty: 2,
+    createdAt: 1700000000000,
+    updatedAt: 1700000000000,
   },
-  async createFileAsync(_dirUri, baseName, mimeType) {
-    assert.equal(mimeType, 'application/json');
-    assert.ok(!baseName.endsWith('.json'), 'createFileAsync não deve receber extensão .json duplicada');
-    let candidate = `${safTreeUri}/document/primary%3ADocuments%2FBoaLista%2F${encodeURIComponent(`${baseName}.json`)}`;
-    let n = 1;
-    while (safFiles.has(candidate)) {
-      candidate = `${safTreeUri}/document/primary%3ADocuments%2FBoaLista%2F${encodeURIComponent(`${baseName} (${n}).json`)}`;
-      n += 1;
-    }
-    safFiles.set(candidate, '');
-    return candidate;
+  {
+    id: 'inv_3',
+    barcode: '7891000315507',
+    name: 'Café Pilão 500g',
+    sourceName: 'Café Pilão 500g',
+    brand: 'Pilão',
+    quantity: '500g',
+    categories: 'Mercearia',
+    price: 19.9,
+    stockQty: 1,
+    createdAt: 1700000000000,
+    updatedAt: 1700000000000,
   },
-  async writeAsStringAsync(fileUri, content) {
-    const prev = safFiles.get(fileUri) || '';
-    // Reproduz bug real do Android SAF: sobrescrita mais curta preserva cauda antiga
-    safFiles.set(
-      fileUri,
-      prev.length > content.length ? content + prev.slice(content.length) : content
-    );
-  },
-  async readAsStringAsync(fileUri) {
-    if (!safFiles.has(fileUri)) throw new Error('ENOENT');
-    return safFiles.get(fileUri);
-  },
-};
+];
 
-const write4 = await writeInventoryJsonToSafDirectory(safTreeUri, serializedJson, { saf: mockSaf });
-assert.equal(write4.ok, true);
-assert.equal(safFiles.size, 1);
-
-const smallerJson = serializeInventoryJson([sampleInvForJson[0]], { updatedAtMs: 1734860900000 });
-assert.ok(smallerJson.length < serializedJson.length);
-const write1 = await writeInventoryJsonToSafDirectory(safTreeUri, smallerJson, {
-  saf: mockSaf,
-  previousFileUri: write4.fileUri,
-  previousBytes: write4.bytes,
+const incomingJsonPayload = JSON.stringify({
+  schema: 'boalista.inventory.v1',
+  items: [
+    // Mesmo EAN do inv_1: deve atualizar descrição e valores sem duplicar
+    {
+      barcode: '7894900011517',
+      name: 'Refrigerante Coca-Cola Original 2L',
+      price: '9,49',
+      stockQty: 6,
+      notes: 'Promoção atacado',
+    },
+    // Duplicata dentro do próprio JSON do mesmo EAN: deve apenas atualizar inv_1 de novo
+    {
+      barcode: '7894900011517',
+      name: 'Refrigerante Coca-Cola Original 2L',
+      price: 9.79,
+      stockQty: 7,
+    },
+    // Mesmo nome normalizado do inv_2 (que estava sem EAN): atualiza preço e vincula EAN sem duplicar
+    {
+      barcode: '7896006700011',
+      name: 'Acucar Cristal 1kg',
+      brand: 'União',
+      price: 'R$ 5,20',
+      stockQty: 4,
+    },
+    // Mesmo item inv_3 sem nenhuma alteração: conta como unchanged e não duplica
+    {
+      barcode: '7891000315507',
+      name: 'Café Pilão 500g',
+      brand: 'Pilão',
+      quantity: '500g',
+      category: 'Mercearia',
+      price: 19.9,
+      stockQty: 1,
+    },
+    // Item genuinamente novo: deve ser adicionado
+    {
+      barcode: '7896006711111',
+      name: 'Arroz Tio João 5kg',
+      brand: 'Tio João',
+      quantity: '5kg',
+      category: 'Mercearia',
+      price: 28.9,
+      stockQty: 2,
+    },
+  ],
 });
-assert.equal(write1.ok, true);
-assert.equal(safFiles.size, 1, 'Não deve criar arquivo duplicado (1) no SAF');
-const finalUri = Array.from(safFiles.keys())[0];
-assert.equal(findMatchingSafFileUris([finalUri], DEFAULT_INVENTORY_JSON_FILENAME).length, 1);
-const parsedAfterShrink = JSON.parse(safFiles.get(finalUri));
-assert.equal(parsedAfterShrink.items.length, 1, 'JSON reduzido não pode manter bytes antigos no final');
-assert.equal(parsedAfterShrink.summary.totalProducts, 1);
 
-// 22D: Leitura e parse tolerante (schema v1, array puro, JSON inválido)
-const readBack = await readInventoryJsonFromSafDirectory(safTreeUri, { saf: mockSaf });
-assert.equal(readBack.ok, true);
-assert.equal(readBack.schema, INVENTORY_JSON_SCHEMA);
-assert.equal(readBack.items.length, 1);
-assert.equal(readBack.items[0].barcode, '7894900011517');
+const smartMerge = mergeImportedInventoryItems(existingForImport, incomingJsonPayload, 1750000000000);
+assert.equal(smartMerge.ok, true);
+assert.equal(smartMerge.added, 1, 'Apenas 1 item realmente novo deve ser adicionado');
+assert.equal(smartMerge.updated, 2, 'inv_1 e inv_2 devem ser atualizados');
+assert.equal(smartMerge.unchanged, 1, 'inv_3 não mudou e deve contar como unchanged');
+assert.equal(smartMerge.total, 4, 'Não pode haver itens repetidos (3 existentes + 1 novo = 4)');
 
-const parsedArray = parseInventoryJsonPayload([{ name: 'Sabão em Pó', barcode: '12345678' }]);
-assert.equal(parsedArray.ok, true);
-assert.equal(parsedArray.items.length, 1);
+const mergedCoca = smartMerge.inventory.find((i) => i.id === 'inv_1');
+assert.equal(mergedCoca.name, 'Refrigerante Coca-Cola Original 2L');
+assert.equal(mergedCoca.sourceName, 'COCA COLA 2L', 'sourceName original preservado');
+assert.equal(mergedCoca.price, 9.79);
+assert.equal(mergedCoca.stockQty, 7);
+assert.equal(mergedCoca.notes, 'Promoção atacado');
 
-const parsedBroken = parseInventoryJsonPayload('{quebrado');
-assert.equal(parsedBroken.ok, false);
+const mergedSugar = smartMerge.inventory.find((i) => i.id === 'inv_2');
+assert.equal(mergedSugar.barcode, '7896006700011');
+assert.equal(mergedSugar.brand, 'União');
+assert.equal(mergedSugar.price, 5.2);
+assert.equal(mergedSugar.stockQty, 4);
+
+const parsedPlainArr = parseInventoryJsonPayload([{ descricao: 'Sabão em Pó 1kg', ean: '7891150000001', preco: '14,90' }]);
+assert.equal(parsedPlainArr.ok, true);
+assert.equal(parsedPlainArr.items.length, 1);
+
+const parsedInvalid = parseInventoryJsonPayload('{json_quebrado');
+assert.equal(parsedInvalid.ok, false);
+
+// -----------------------------------------------------------------------------
+// Teste 25: OCR de Notas Fiscais — layouts reais difíceis (2 linhas sem x, ponto em 1.000, UN., sem UN)
+// -----------------------------------------------------------------------------
+const trickyOcrText = [
+  'ATAKAREJO DISTRIBUIDOR DE ALIMENTOS LTDA',
+  'CNPJ: 73.849.952/0001-58',
+  'DATA DA EMISSAO: 22/12/2026 14:30',
+  // Caso A: DANFE 2 linhas onde descrição está acima e colunas fiscais + unidade + valores abaixo (sem "x")
+  '001 7894900011517 REFRIGERANTE COCA COLA PET 2L',
+  '22021000 060 5405 UN. 2.000 8,49 16,98',
+  // Caso B: Cupom NFC-e rotulado (Qtde. / Vl. Unit. / Vl. Total)
+  '002 CAFE PILAO TORRADO 500G',
+  'Qtde.: 1.000 UN Vl. Unit.: 19,90 Vl. Total: 19,90',
+  // Caso C: Linha única com multiplicador explícito "x" e unidade colada
+  '003 LEITE INTEGRAL ITALAC 1L 3UN x 5,49 16,47',
+  // Caso D: Linha DANFE onde o OCR distorceu/omitiu a coluna UN, mas a matemática qty*unit=total bate
+  '004 ARROZ TIO JOAO 5KG 10063021 000 5102 2,00 25,00 50,00',
+  'VALOR TOTAL DA NOTA R$ 103,35',
+].join('\n');
+
+const trickyParsed = parseInvoiceOcrResult(trickyOcrText);
+assert.equal(trickyParsed.ok, true);
+assert.equal(trickyParsed.items.length, 4, 'Deve extrair todos os 4 itens de layouts OCR difíceis');
+assert.equal(trickyParsed.items[0].qty, 2, '1.000/2.000 com ponto de OCR deve ser interpretado como 2 e não 2000');
+assert.equal(trickyParsed.items[0].total, 16.98);
+assert.equal(trickyParsed.items[1].qty, 1);
+assert.equal(trickyParsed.items[1].total, 19.9);
+assert.equal(trickyParsed.items[2].qty, 3);
+assert.equal(trickyParsed.items[2].total, 16.47);
+assert.equal(trickyParsed.items[3].qty, 2);
+assert.equal(trickyParsed.items[3].total, 50);
+assert.equal(trickyParsed.totalValue, 103.35);
 
 console.log('ALL VERIFICATION CHECKS PASSED:', {
   apkProducts: meta.totalApkProducts,

@@ -11,9 +11,11 @@ import {
   Alert,
   Share,
   Linking,
+  Platform,
+  KeyboardAvoidingView,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Clipboard from 'expo-clipboard';
 import { colors, radius, shadows } from '../theme/colors';
 import { databaseService } from '../services/databaseService';
@@ -37,6 +39,8 @@ import ScrapeProgressCard from '../components/ScrapeProgressCard';
 
 export default function MoreScreen({ navigation }) {
   const { state } = useAppDatabase();
+  const insets = useSafeAreaInsets();
+  const modalBottomPad = Math.max(20, insets.bottom + 12);
   const stats = databaseService.getStorageStats();
   const stores = databaseService.getStores();
   const userLoc = state.settings?.userLocation || null;
@@ -55,6 +59,10 @@ export default function MoreScreen({ navigation }) {
   const [newStoreVisible, setNewStoreVisible] = useState(false);
   const [restoreVisible, setRestoreVisible] = useState(false);
   const [restoreJsonText, setRestoreJsonText] = useState('');
+  const [invImportVisible, setInvImportVisible] = useState(false);
+  const [invImportText, setInvImportText] = useState('');
+  const [invImportFileName, setInvImportFileName] = useState('');
+  const [invImportBusy, setInvImportBusy] = useState(false);
   const [storeGroup, setStoreGroup] = useState('atakarejo');
   const [branchName, setBranchName] = useState('');
   const [street, setStreet] = useState('');
@@ -223,6 +231,94 @@ export default function MoreScreen({ navigation }) {
     }
   };
 
+  const applySmartInventoryJson = async (rawContent, sourceLabel = '') => {
+    const trimmed = String(rawContent || '').trim();
+    if (!trimmed) {
+      Alert.alert('JSON vazio', 'Escolha um arquivo .json ou cole o conteúdo do estoque.');
+      return;
+    }
+    setInvImportBusy(true);
+    try {
+      const res = await databaseService.importInventoryJsonSmart(trimmed);
+      if (!res.ok) {
+        Alert.alert('JSON Inválido', res.error || 'Não foi possível ler os produtos do JSON.');
+        return;
+      }
+      setInvImportVisible(false);
+      setInvImportText('');
+      setInvImportFileName('');
+      const lines = [];
+      if (sourceLabel) lines.push(`Arquivo: ${sourceLabel}`);
+      lines.push(`• ${res.added} produto(s) novo(s) adicionado(s)`);
+      lines.push(`• ${res.updated} produto(s) existente(s) atualizado(s) (valores e descrição)`);
+      if (res.unchanged > 0) {
+        lines.push(`• ${res.unchanged} já estava(m) igual(is) (sem duplicar)`);
+      }
+      lines.push(`\nTotal atual no estoque: ${res.total} produto(s).`);
+      Alert.alert('Estoque Importado', lines.join('\n'));
+    } catch (e) {
+      Alert.alert('Erro na Importação', e?.message || 'Não foi possível importar o JSON do estoque.');
+    } finally {
+      setInvImportBusy(false);
+    }
+  };
+
+  const handlePickInventoryJsonFile = async () => {
+    setInvImportBusy(true);
+    try {
+      const DocumentPicker = require('expo-document-picker');
+      const picked = await DocumentPicker.getDocumentAsync({
+        type: ['application/json', 'text/json', 'text/plain', '*/*'],
+        copyToCacheDirectory: true,
+        multiple: false,
+      });
+      if (picked?.canceled || !picked?.assets?.length) return;
+      const asset = picked.assets[0];
+      let content = '';
+      if (Platform.OS === 'web') {
+        if (asset.file && typeof asset.file.text === 'function') {
+          content = await asset.file.text();
+        } else if (asset.uri) {
+          const resp = await fetch(asset.uri);
+          content = await resp.text();
+        }
+      } else {
+        const FileSystem = require('expo-file-system');
+        content = await FileSystem.readAsStringAsync(asset.uri, {
+          encoding: FileSystem.EncodingType?.UTF8 || 'utf8',
+        });
+      }
+      if (!content || !content.trim()) {
+        Alert.alert('Arquivo vazio', 'O arquivo selecionado não possui conteúdo.');
+        return;
+      }
+      setInvImportFileName(asset.name || 'estoque.json');
+      setInvImportText(content);
+      await applySmartInventoryJson(content, asset.name || 'estoque.json');
+    } catch (e) {
+      Alert.alert(
+        'Não foi possível abrir o arquivo',
+        e?.message || 'Tente colar o conteúdo JSON diretamente no campo abaixo.'
+      );
+    } finally {
+      setInvImportBusy(false);
+    }
+  };
+
+  const handlePasteInventoryClipboard = async () => {
+    try {
+      const clip = await Clipboard.getStringAsync();
+      if (!clip || !clip.trim()) {
+        Alert.alert('Área de transferência vazia', 'Copie um JSON de estoque antes de colar.');
+        return;
+      }
+      setInvImportText(clip);
+      setInvImportFileName('');
+    } catch (e) {
+      Alert.alert('Erro ao colar', 'Não foi possível ler a área de transferência.');
+    }
+  };
+
   const handleClearSefazCache = async () => {
     await LocalCacheManager.clearAll();
     Alert.alert('Preços Atualizados', 'Cache de preços limpo. Novas buscas consultarão os valores mais recentes.');
@@ -233,7 +329,7 @@ export default function MoreScreen({ navigation }) {
       <View style={styles.header}>
         <Text style={styles.headerTitle}>Configurações & Sobre</Text>
         <Text style={styles.headerSub}>
-          BoaLista v2.6.2 • {userLoc?.city ? `${userLoc.city} - ${userLoc.state}` : 'Comparador Regional'}
+          BoaLista v2.6.10 • {userLoc?.city ? `${userLoc.city} - ${userLoc.state}` : 'Comparador Regional'}
         </Text>
       </View>
 
@@ -448,6 +544,25 @@ export default function MoreScreen({ navigation }) {
             <Ionicons name="chevron-forward" size={20} color={colors.textTertiary} />
           </TouchableOpacity>
 
+          <TouchableOpacity
+            style={styles.menuRow}
+            onPress={() => {
+              setInvImportFileName('');
+              setInvImportVisible(true);
+            }}
+          >
+            <View style={[styles.menuIcon, { backgroundColor: '#EDE9FE' }]}>
+              <Ionicons name="code-slash-outline" size={20} color="#6D28D9" />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.menuTitle}>Importar Estoque em JSON</Text>
+              <Text style={styles.menuSub}>
+                Compara com a lista atual: atualiza valores e descrição sem duplicar
+              </Text>
+            </View>
+            <Ionicons name="chevron-forward" size={20} color={colors.textTertiary} />
+          </TouchableOpacity>
+
           <TouchableOpacity style={styles.menuRow} onPress={() => setRestoreVisible(true)}>
             <View style={[styles.menuIcon, { backgroundColor: colors.primarySoft }]}>
               <Ionicons name="cloud-upload-outline" size={20} color={colors.primaryDark} />
@@ -510,7 +625,7 @@ export default function MoreScreen({ navigation }) {
         </View>
 
         <View style={styles.aboutFooterCard}>
-          <Text style={styles.aboutFooterTitle}>Sobre o BoaLista v2.6.9</Text>
+          <Text style={styles.aboutFooterTitle}>Sobre o BoaLista v2.6.10</Text>
           <Text style={styles.aboutFooterText}>
             Comparador regional de preços de supermercados, listas de compras, estoque e leitura de notas fiscais direto no seu aparelho, sem necessidade de login.
           </Text>
@@ -661,6 +776,92 @@ export default function MoreScreen({ navigation }) {
             </TouchableOpacity>
           </View>
         </View>
+      </Modal>
+
+      {/* Modal Importar Estoque em JSON (compara e atualiza sem duplicar) */}
+      <Modal
+        visible={invImportVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setInvImportVisible(false)}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={styles.modalOverlay}
+        >
+          <View style={[styles.modalCard, { paddingBottom: modalBottomPad }]}>
+            <View style={styles.modalHead}>
+              <Text style={styles.modalTitle}>Importar Estoque (JSON)</Text>
+              <TouchableOpacity onPress={() => setInvImportVisible(false)}>
+                <Ionicons name="close" size={24} color={colors.textSecondary} />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+              <View style={styles.importInfoBox}>
+                <Ionicons name="git-compare-outline" size={18} color={colors.primaryDark} />
+                <Text style={styles.importInfoText}>
+                  Se o estoque já tiver itens, o app compara por código de barras (EAN) ou nome: produtos existentes têm apenas os valores e descrição atualizados (sem repetir itens), e produtos novos são adicionados.
+                </Text>
+              </View>
+
+              <TouchableOpacity
+                style={[styles.primaryBtn, { flexDirection: 'row', justifyContent: 'center', gap: 8 }]}
+                disabled={invImportBusy}
+                onPress={handlePickInventoryJsonFile}
+              >
+                {invImportBusy ? (
+                  <ActivityIndicator color={colors.white} />
+                ) : (
+                  <>
+                    <Ionicons name="document-attach-outline" size={18} color={colors.white} />
+                    <Text style={styles.primaryBtnText}>Escolher Arquivo .json</Text>
+                  </>
+                )}
+              </TouchableOpacity>
+
+              <View style={styles.orDividerRow}>
+                <View style={styles.orDividerLine} />
+                <Text style={styles.orDividerText}>ou cole o JSON abaixo</Text>
+                <View style={styles.orDividerLine} />
+              </View>
+
+              <TouchableOpacity
+                style={styles.secondaryOutlineBtn}
+                disabled={invImportBusy}
+                onPress={handlePasteInventoryClipboard}
+              >
+                <Ionicons name="clipboard-outline" size={16} color={colors.primaryDark} />
+                <Text style={styles.secondaryOutlineBtnText}>Colar da Área de Transferência</Text>
+              </TouchableOpacity>
+
+              {invImportFileName ? (
+                <Text style={styles.selectedFileHint}>Arquivo carregado: {invImportFileName}</Text>
+              ) : null}
+
+              <TextInput
+                style={[styles.input, { height: 120, textAlignVertical: 'top' }]}
+                multiline
+                placeholder='{"schema":"boalista.inventory.v1","items":[...]}'
+                placeholderTextColor={colors.textTertiary}
+                value={invImportText}
+                onChangeText={setInvImportText}
+              />
+
+              <TouchableOpacity
+                style={[
+                  styles.primaryBtn,
+                  { backgroundColor: colors.primaryDark },
+                  (!invImportText.trim() || invImportBusy) && { opacity: 0.55 },
+                ]}
+                disabled={!invImportText.trim() || invImportBusy}
+                onPress={() => applySmartInventoryJson(invImportText, invImportFileName)}
+              >
+                <Text style={styles.primaryBtnText}>Comparar e Importar Estoque</Text>
+              </TouchableOpacity>
+            </ScrollView>
+          </View>
+        </KeyboardAvoidingView>
       </Modal>
 
       {/* Modal Restaurar Backup JSON */}
@@ -866,4 +1067,61 @@ const styles = StyleSheet.create({
   },
   aboutFooterTitle: { fontSize: 14, fontWeight: '800', color: colors.primaryDark, marginBottom: 4 },
   aboutFooterText: { fontSize: 12, color: colors.textSecondary, lineHeight: 18 },
+  importInfoBox: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    backgroundColor: colors.primaryTint,
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
+    borderRadius: radius.md,
+    padding: 10,
+    marginBottom: 12,
+  },
+  importInfoText: {
+    flex: 1,
+    fontSize: 12,
+    lineHeight: 17,
+    color: colors.primaryDark,
+    fontWeight: '600',
+  },
+  orDividerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginVertical: 12,
+  },
+  orDividerLine: {
+    flex: 1,
+    height: 1,
+    backgroundColor: colors.divider,
+  },
+  orDividerText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: colors.textSecondary,
+  },
+  secondaryOutlineBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    borderWidth: 1,
+    borderColor: colors.primary,
+    backgroundColor: colors.white,
+    paddingVertical: 9,
+    borderRadius: radius.md,
+    marginBottom: 10,
+  },
+  secondaryOutlineBtnText: {
+    fontSize: 12.5,
+    fontWeight: '800',
+    color: colors.primaryDark,
+  },
+  selectedFileHint: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: colors.primaryDark,
+    marginBottom: 6,
+  },
 });

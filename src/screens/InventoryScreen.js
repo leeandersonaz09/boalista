@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -30,17 +30,6 @@ import {
   exportInventoryToHtmlFile,
   exportInventoryToJsonFile,
 } from '../services/excelExportService';
-import {
-  DEFAULT_INVENTORY_JSON_FILENAME,
-  loadInventoryAutoBackupConfig,
-  subscribeInventoryAutoBackup,
-  getInventoryAutoBackupState,
-  isInventoryAutoBackupSupported,
-  pickInventoryBackupDirectory,
-  syncInventoryBackupNow,
-  disableInventoryAutoBackup,
-  readConfiguredInventoryBackup,
-} from '../services/inventoryAutoBackupService';
 import { useAppDatabase } from '../hooks/useAppDatabase';
 import ProductIcon from '../components/ProductIcon';
 import PriceSourceBadge from '../components/PriceSourceBadge';
@@ -65,25 +54,200 @@ function formatMoneyEdit(val) {
   return Number.isFinite(n) && n > 0 ? n.toFixed(2).replace('.', ',') : '';
 }
 
-function formatSyncTimeLabel(ts) {
-  const n = Number(ts);
-  if (!Number.isFinite(n) || n <= 0) return '';
-  try {
-    const d = new Date(n);
-    const pad = (v) => String(v).padStart(2, '0');
-    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  } catch (e) {
-    return '';
-  }
-}
+const InventoryCard = React.memo(function InventoryCard({
+  item,
+  selectionMode,
+  isSelected,
+  callbacksRef,
+}) {
+  const qty = Math.max(0, Number(item.stockQty ?? 1));
+  const sefazLow = Number(item.lowestSefazPrice);
+  return (
+    <TouchableOpacity
+      style={[styles.card, isSelected && styles.cardSelected]}
+      activeOpacity={0.86}
+      onPress={() => {
+        if (selectionMode) {
+          callbacksRef.current.toggleSelectItem(item.id);
+        } else {
+          callbacksRef.current.handleOpenItemAddress(item);
+        }
+      }}
+      onLongPress={() => {
+        if (!selectionMode) {
+          callbacksRef.current.enterSelectionMode(item.id);
+        } else {
+          callbacksRef.current.toggleSelectItem(item.id);
+        }
+      }}
+    >
+      <View style={styles.cardTop}>
+        {selectionMode && (
+          <TouchableOpacity
+            style={styles.selectCheckboxWrap}
+            onPress={() => callbacksRef.current.toggleSelectItem(item.id)}
+            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+          >
+            <Ionicons
+              name={isSelected ? 'checkbox' : 'square-outline'}
+              size={24}
+              color={isSelected ? colors.red : colors.textTertiary}
+            />
+          </TouchableOpacity>
+        )}
+        <ProductIcon topCategoryId={75} size={56} imageUrl={item.imageUrl} />
+        <View style={styles.cardBody}>
+          <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 8 }}>
+            <Text style={[styles.cardTitle, { flex: 1 }]} numberOfLines={2}>
+              {item.name}
+            </Text>
+            {!selectionMode && (
+              <TouchableOpacity
+                style={styles.cardDeleteIconBtn}
+                onPress={() => callbacksRef.current.handleDeleteItem(item)}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              >
+                <Ionicons name="trash-outline" size={17} color={colors.red} />
+              </TouchableOpacity>
+            )}
+          </View>
+          <View style={styles.badgeLine}>
+            {item.brand ? (
+              <Text style={styles.brandText}>{item.brand}</Text>
+            ) : null}
+            {item.quantity ? (
+              <View style={styles.metaPill}>
+                <Text style={styles.metaPillText}>{item.quantity}</Text>
+              </View>
+            ) : null}
+            {item.categories ? (
+              <View style={styles.catPill}>
+                <Text style={styles.catPillText} numberOfLines={1}>
+                  {String(item.categories).split('>')[0].split(',')[0].trim()}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+
+          {item.barcode ? (
+            <TouchableOpacity
+              style={styles.barcodePill}
+              onPress={() => callbacksRef.current.handleCopyBarcode(item.barcode)}
+            >
+              <Ionicons name="barcode-outline" size={13} color={colors.textSecondary} />
+              <Text style={styles.barcodeText}>{item.barcode}</Text>
+              <Ionicons name="copy-outline" size={12} color={colors.textSecondary} />
+            </TouchableOpacity>
+          ) : (
+            <TouchableOpacity
+              style={styles.missingBarcodePill}
+              onPress={() => callbacksRef.current.openManualForm(item)}
+            >
+              <Ionicons name="alert-circle" size={13} color="#B45309" />
+              <Text style={styles.missingBarcodeText}>
+                Sem código de barras • Toque para vincular
+              </Text>
+            </TouchableOpacity>
+          )}
+          {item.needsNameReview ? (
+            <TouchableOpacity
+              style={styles.reviewNamePill}
+              onPress={() => callbacksRef.current.openManualForm(item)}
+            >
+              <Ionicons name="create-outline" size={12} color="#92400E" />
+              <Text style={styles.reviewNameText}>Revisar nome</Text>
+            </TouchableOpacity>
+          ) : null}
+        </View>
+      </View>
+
+      {/* Linha de Preço + Menor Preço SEFAZ-BA + Controle de Quantidade */}
+      <View style={styles.cardMid}>
+        <View style={{ flex: 1 }}>
+          <Text style={styles.priceLabel}>Preço Registrado:</Text>
+          <Text style={styles.unitPrice}>{formatCurrencyBRL(item.price)}</Text>
+          {sefazLow > 0 ? (
+            <View style={styles.sefazBadge}>
+              <Ionicons name="shield-checkmark" size={12} color="#047857" />
+              <Text style={styles.sefazBadgeText} numberOfLines={1}>
+                Menor SEFAZ-BA: {formatCurrencyBRL(sefazLow)} ({item.bestSefazStore || 'Mercado'})
+              </Text>
+            </View>
+          ) : null}
+        </View>
+
+        <View style={styles.qtyBox}>
+          <TouchableOpacity
+            style={[styles.qtyBtn, selectionMode && { opacity: 0.45 }]}
+            disabled={selectionMode}
+            onPress={() => databaseService.adjustInventoryStock(item.id, -1)}
+          >
+            <Ionicons name="remove" size={16} color={colors.primaryDark} />
+          </TouchableOpacity>
+          <View style={styles.qtyValWrap}>
+            <Text style={styles.qtyVal}>{qty}</Text>
+            <Text style={styles.qtySub}>un.</Text>
+          </View>
+          <TouchableOpacity
+            style={[styles.qtyBtn, { backgroundColor: colors.primary }, selectionMode && { opacity: 0.45 }]}
+            disabled={selectionMode}
+            onPress={() => databaseService.adjustInventoryStock(item.id, 1)}
+          >
+            <Ionicons name="add" size={16} color={colors.white} />
+          </TouchableOpacity>
+        </View>
+      </View>
+
+      {/* Endereço clicável (Waze / Maps) */}
+      {!selectionMode && (
+        <View style={styles.addressPreviewRow}>
+          <Ionicons name="location" size={14} color={colors.primaryDark} />
+          <Text style={styles.addressPreviewText} numberOfLines={1}>
+            {item.bestSefazAddress
+              ? `${item.bestSefazStore ? `${item.bestSefazStore} • ` : ''}${item.bestSefazAddress}`
+              : 'Toque para ver o endereço do mercado (Waze / Maps)'}
+          </Text>
+          <Ionicons name="navigate-outline" size={14} color={colors.primary} />
+        </View>
+      )}
+
+      {/* Botões de Ação */}
+      {!selectionMode && (
+        <View style={styles.cardActions}>
+          <TouchableOpacity
+            style={styles.sefazCompareBtn}
+            onPress={() => callbacksRef.current.handleCompareSefaz(item)}
+          >
+            <Ionicons name="flash" size={15} color={colors.white} />
+            <Text style={styles.sefazCompareText}>Comparar SEFAZ-BA</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.editBtn}
+            onPress={() => callbacksRef.current.openManualForm(item)}
+          >
+            <Ionicons name="create-outline" size={15} color={colors.primaryDark} />
+            <Text style={styles.editBtnText}>Editar</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.cardDeleteActionBtn}
+            onPress={() => callbacksRef.current.handleDeleteItem(item)}
+          >
+            <Ionicons name="trash-outline" size={16} color={colors.red} />
+          </TouchableOpacity>
+        </View>
+      )}
+    </TouchableOpacity>
+  );
+});
 
 export default function InventoryScreen({ navigation, route }) {
-  const { state } = useAppDatabase();
+  const { state } = useAppDatabase(['inventory', 'settings']);
   const insets = useSafeAreaInsets();
   const modalBottomPad = Math.max(20, insets.bottom + 12);
   const userLoc = state.settings?.userLocation || null;
 
   const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
   const [selectedCategory, setSelectedCategory] = useState('Todas');
   const [sortBy, setSortBy] = useState('recent'); // 'recent' | 'price_asc' | 'name'
 
@@ -129,10 +293,9 @@ export default function InventoryScreen({ navigation, route }) {
   const [exporting, setExporting] = useState(false);
   const [fabOpen, setFabOpen] = useState(false);
 
-  // Espelhamento JSON automático do estoque (pasta pública Android SAF)
-  const [autoBackup, setAutoBackup] = useState(() => getInventoryAutoBackupState());
-  const [autoBackupModalVisible, setAutoBackupModalVisible] = useState(false);
-  const [autoBackupBusy, setAutoBackupBusy] = useState(false);
+  // Seleção múltipla para exclusão em lote
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState(() => new Set());
 
   // Modal de Endereço do Mercado + Waze / Google Maps
   const [selectedStoreModal, setSelectedStoreModal] = useState(null);
@@ -144,10 +307,7 @@ export default function InventoryScreen({ navigation, route }) {
   const lastSavedTimerRef = useRef(null);
 
   useEffect(() => {
-    const unsub = subscribeInventoryAutoBackup(setAutoBackup);
-    loadInventoryAutoBackupConfig().catch(() => {});
     return () => {
-      unsub();
       if (lastSavedTimerRef.current) clearTimeout(lastSavedTimerRef.current);
     };
   }, []);
@@ -165,13 +325,102 @@ export default function InventoryScreen({ navigation, route }) {
   const summary = useMemo(
     () =>
       databaseService.getInventory({
-        query,
+        query: deferredQuery,
         category: selectedCategory,
         sortBy,
       }),
-    [state.inventory, query, selectedCategory, sortBy]
+    [state.inventory, deferredQuery, selectedCategory, sortBy]
   );
   const hasActiveFilter = allInventory.length > 0 && summary.items.length !== allInventory.length;
+
+  const visibleIds = useMemo(
+    () => summary.items.map((it) => String(it.id)),
+    [summary.items]
+  );
+  const selectedCount = selectedIds.size;
+  const allVisibleSelected =
+    visibleIds.length > 0 && visibleIds.every((id) => selectedIds.has(id));
+
+  useEffect(() => {
+    if (!selectionMode) return;
+    if (allInventory.length === 0) {
+      setSelectionMode(false);
+      setSelectedIds(new Set());
+      return;
+    }
+    const existing = new Set(allInventory.map((it) => String(it.id)));
+    setSelectedIds((prev) => {
+      let changed = false;
+      const next = new Set();
+      prev.forEach((id) => {
+        if (existing.has(id)) next.add(id);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [allInventory, selectionMode]);
+
+  const enterSelectionMode = (initialId = null) => {
+    setFabOpen(false);
+    setSelectionMode(true);
+    if (initialId !== null && initialId !== undefined) {
+      setSelectedIds(new Set([String(initialId)]));
+    } else {
+      setSelectedIds(new Set());
+    }
+  };
+
+  const exitSelectionMode = () => {
+    setSelectionMode(false);
+    setSelectedIds(new Set());
+  };
+
+  const toggleSelectItem = (id) => {
+    const key = String(id);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = () => {
+    if (visibleIds.length === 0) return;
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        visibleIds.forEach((id) => next.delete(id));
+      } else {
+        visibleIds.forEach((id) => next.add(id));
+      }
+      return next;
+    });
+  };
+
+  const handleDeleteSelected = () => {
+    const idsToDelete = Array.from(selectedIds);
+    const count = idsToDelete.length;
+    if (count === 0) return;
+    const isDeletingAll = count >= allInventory.length && allInventory.length > 0;
+    Alert.alert(
+      isDeletingAll ? 'Apagar Todo o Estoque?' : `Apagar ${count} Produto(s)?`,
+      isDeletingAll
+        ? `Você selecionou todos os ${count} produto(s) do seu estoque.\n\nEssa ação não pode ser desfeita.`
+        : `Deseja remover os ${count} produto(s) selecionado(s) do seu estoque?\n\nEssa ação não pode ser desfeita.`,
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: isDeletingAll ? `Apagar Tudo (${count})` : `Apagar (${count})`,
+          style: 'destructive',
+          onPress: async () => {
+            await databaseService.deleteInventoryItems(idsToDelete);
+            exitSelectionMode();
+          },
+        },
+      ]
+    );
+  };
 
   const resetScannerState = () => {
     isProcessingRef.current = false;
@@ -424,7 +673,7 @@ export default function InventoryScreen({ navigation, route }) {
         return;
       }
 
-      // Salva também cotações SEFAZ-BA retornadas no banco de preços do BoaLista
+      // Salva cotações SEFAZ-BA em segundo plano (sem bloquear a resposta do scanner!)
       if (Array.isArray(scanResult.sefazOffers) && scanResult.sefazOffers.length > 0) {
         const entries = scanResult.sefazOffers.slice(0, 10).map((off) => ({
           productId: scanResult.apkProductId || null,
@@ -448,7 +697,7 @@ export default function InventoryScreen({ navigation, route }) {
           imageUrl: off.imageUrl || scanResult.imageUrl,
           promoTag: off.promoTag,
         }));
-        await databaseService.applyScrapedPrices(entries);
+        databaseService.applyScrapedPrices(entries).catch(() => {});
       }
 
       const barcodeSaved = saved.record.barcode;
@@ -823,121 +1072,6 @@ export default function InventoryScreen({ navigation, route }) {
     }
   };
 
-  const handlePickAutoBackupFolder = async () => {
-    setAutoBackupBusy(true);
-    try {
-      const res = await pickInventoryBackupDirectory(allInventory);
-      if (res?.cancelled) return;
-      if (res?.ok) {
-        Alert.alert(
-          'Pasta JSON Ativada',
-          `Arquivo "${DEFAULT_INVENTORY_JSON_FILENAME}" salvo em "${res.folderLabel}" com ${res.itemCount} produto(s).\n\nA partir de agora, sempre que você salvar, editar ou apagar um item do estoque, esse arquivo será atualizado automaticamente.`
-        );
-      } else {
-        Alert.alert(
-          'Não foi possível ativar',
-          res?.error || 'Tente escolher uma subpasta como Documentos/BoaLista ou Download/BoaLista.'
-        );
-      }
-    } finally {
-      setAutoBackupBusy(false);
-    }
-  };
-
-  const handleSyncAutoBackupNow = async () => {
-    setAutoBackupBusy(true);
-    try {
-      const res = await syncInventoryBackupNow(allInventory);
-      if (res?.ok) {
-        Alert.alert(
-          'JSON Atualizado',
-          `"${DEFAULT_INVENTORY_JSON_FILENAME}" atualizado em "${res.folderLabel}" com ${res.itemCount} produto(s).`
-        );
-      } else {
-        Alert.alert(
-          'Falha ao atualizar',
-          res?.error || 'Verifique se a pasta ainda existe e tem permissão de escrita.'
-        );
-      }
-    } finally {
-      setAutoBackupBusy(false);
-    }
-  };
-
-  const handleRestoreFromAutoBackup = async () => {
-    setAutoBackupBusy(true);
-    try {
-      const readRes = await readConfiguredInventoryBackup();
-      if (!readRes?.ok) {
-        Alert.alert(
-          'Não foi possível ler',
-          readRes?.error || `Arquivo "${DEFAULT_INVENTORY_JSON_FILENAME}" não encontrado.`
-        );
-        return;
-      }
-      const foundCount = readRes.items.length;
-      if (foundCount === 0) {
-        Alert.alert('Arquivo vazio', 'O arquivo JSON encontrado não contém produtos válidos.');
-        return;
-      }
-      Alert.alert(
-        'Restaurar Estoque do JSON',
-        `Foram encontrados ${foundCount} produto(s) em "${autoBackup.fileName || DEFAULT_INVENTORY_JSON_FILENAME}".\n\nComo deseja restaurar?`,
-        [
-          { text: 'Cancelar', style: 'cancel' },
-          {
-            text: 'Mesclar (novos)',
-            onPress: async () => {
-              const imp = await databaseService.importInventoryFromJson(readRes.items, 'merge', {
-                skipAutoBackup: true,
-              });
-              if (imp?.ok) {
-                Alert.alert(
-                  'Estoque Mesclado',
-                  `${imp.added} produto(s) adicionado(s), ${imp.skipped} já existente(s). Total atual: ${imp.total}.`
-                );
-              }
-            },
-          },
-          {
-            text: 'Substituir tudo',
-            style: 'destructive',
-            onPress: async () => {
-              const imp = await databaseService.importInventoryFromJson(readRes.items, 'replace', {
-                skipAutoBackup: true,
-              });
-              if (imp?.ok) {
-                Alert.alert(
-                  'Estoque Restaurado',
-                  `Estoque substituído com ${imp.total} produto(s) do arquivo JSON.`
-                );
-              }
-            },
-          },
-        ]
-      );
-    } finally {
-      setAutoBackupBusy(false);
-    }
-  };
-
-  const handleDisableAutoBackup = () => {
-    Alert.alert(
-      'Desativar Pasta Automática',
-      'O BoaLista vai parar de atualizar o arquivo automaticamente.\n\nO arquivo JSON já salvo na pasta do celular NÃO será apagado.',
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Desativar',
-          style: 'destructive',
-          onPress: async () => {
-            await disableInventoryAutoBackup();
-          },
-        },
-      ]
-    );
-  };
-
   const handleCopyBarcode = async (code) => {
     if (!code) return;
     try {
@@ -1122,152 +1256,35 @@ export default function InventoryScreen({ navigation, route }) {
     if (resume === 'scanner') setScannerVisible(true);
   };
 
-  const renderInventoryCard = ({ item }) => {
-    const qty = Math.max(0, Number(item.stockQty ?? 1));
-    const sefazLow = Number(item.lowestSefazPrice);
-    return (
-      <TouchableOpacity
-        style={styles.card}
-        activeOpacity={0.86}
-        onPress={() => handleOpenItemAddress(item)}
-      >
-        <View style={styles.cardTop}>
-          <ProductIcon topCategoryId={75} size={56} imageUrl={item.imageUrl} />
-          <View style={styles.cardBody}>
-            <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 8 }}>
-              <Text style={[styles.cardTitle, { flex: 1 }]} numberOfLines={2}>
-                {item.name}
-              </Text>
-              <TouchableOpacity
-                style={styles.cardDeleteIconBtn}
-                onPress={() => handleDeleteItem(item)}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-              >
-                <Ionicons name="trash-outline" size={17} color={colors.red} />
-              </TouchableOpacity>
-            </View>
-            <View style={styles.badgeLine}>
-              {item.brand ? (
-                <Text style={styles.brandText}>{item.brand}</Text>
-              ) : null}
-              {item.quantity ? (
-                <View style={styles.metaPill}>
-                  <Text style={styles.metaPillText}>{item.quantity}</Text>
-                </View>
-              ) : null}
-              {item.categories ? (
-                <View style={styles.catPill}>
-                  <Text style={styles.catPillText} numberOfLines={1}>
-                    {String(item.categories).split('>')[0].split(',')[0].trim()}
-                  </Text>
-                </View>
-              ) : null}
-            </View>
-
-            {item.barcode ? (
-              <TouchableOpacity
-                style={styles.barcodePill}
-                onPress={() => handleCopyBarcode(item.barcode)}
-              >
-                <Ionicons name="barcode-outline" size={13} color={colors.textSecondary} />
-                <Text style={styles.barcodeText}>{item.barcode}</Text>
-                <Ionicons name="copy-outline" size={12} color={colors.textSecondary} />
-              </TouchableOpacity>
-            ) : (
-              <TouchableOpacity
-                style={styles.missingBarcodePill}
-                onPress={() => openManualForm(item)}
-              >
-                <Ionicons name="alert-circle" size={13} color="#B45309" />
-                <Text style={styles.missingBarcodeText}>
-                  Sem código de barras • Toque para vincular
-                </Text>
-              </TouchableOpacity>
-            )}
-            {item.needsNameReview ? (
-              <TouchableOpacity
-                style={styles.reviewNamePill}
-                onPress={() => openManualForm(item)}
-              >
-                <Ionicons name="create-outline" size={12} color="#92400E" />
-                <Text style={styles.reviewNameText}>Revisar nome</Text>
-              </TouchableOpacity>
-            ) : null}
-          </View>
-        </View>
-
-        {/* Linha de Preço + Menor Preço SEFAZ-BA + Controle de Quantidade */}
-        <View style={styles.cardMid}>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.priceLabel}>Preço Registrado:</Text>
-            <Text style={styles.unitPrice}>{formatCurrencyBRL(item.price)}</Text>
-            {sefazLow > 0 ? (
-              <View style={styles.sefazBadge}>
-                <Ionicons name="shield-checkmark" size={12} color="#047857" />
-                <Text style={styles.sefazBadgeText} numberOfLines={1}>
-                  Menor SEFAZ-BA: {formatCurrencyBRL(sefazLow)} ({item.bestSefazStore || 'Mercado'})
-                </Text>
-              </View>
-            ) : null}
-          </View>
-
-          <View style={styles.qtyBox}>
-            <TouchableOpacity
-              style={styles.qtyBtn}
-              onPress={() => databaseService.adjustInventoryStock(item.id, -1)}
-            >
-              <Ionicons name="remove" size={16} color={colors.primaryDark} />
-            </TouchableOpacity>
-            <View style={styles.qtyValWrap}>
-              <Text style={styles.qtyVal}>{qty}</Text>
-              <Text style={styles.qtySub}>un.</Text>
-            </View>
-            <TouchableOpacity
-              style={[styles.qtyBtn, { backgroundColor: colors.primary }]}
-              onPress={() => databaseService.adjustInventoryStock(item.id, 1)}
-            >
-              <Ionicons name="add" size={16} color={colors.white} />
-            </TouchableOpacity>
-          </View>
-        </View>
-
-        {/* Endereço clicável (Waze / Maps) */}
-        <View style={styles.addressPreviewRow}>
-          <Ionicons name="location" size={14} color={colors.primaryDark} />
-          <Text style={styles.addressPreviewText} numberOfLines={1}>
-            {item.bestSefazAddress
-              ? `${item.bestSefazStore ? `${item.bestSefazStore} • ` : ''}${item.bestSefazAddress}`
-              : 'Toque para ver o endereço do mercado (Waze / Maps)'}
-          </Text>
-          <Ionicons name="navigate-outline" size={14} color={colors.primary} />
-        </View>
-
-        {/* Botões de Ação */}
-        <View style={styles.cardActions}>
-          <TouchableOpacity
-            style={styles.sefazCompareBtn}
-            onPress={() => handleCompareSefaz(item)}
-          >
-            <Ionicons name="flash" size={15} color={colors.white} />
-            <Text style={styles.sefazCompareText}>Comparar SEFAZ-BA</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={styles.editBtn}
-            onPress={() => openManualForm(item)}
-          >
-            <Ionicons name="create-outline" size={15} color={colors.primaryDark} />
-            <Text style={styles.editBtnText}>Editar</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={styles.cardDeleteActionBtn}
-            onPress={() => handleDeleteItem(item)}
-          >
-            <Ionicons name="trash-outline" size={16} color={colors.red} />
-          </TouchableOpacity>
-        </View>
-      </TouchableOpacity>
-    );
+  const cardCallbacksRef = useRef({});
+  cardCallbacksRef.current = {
+    toggleSelectItem,
+    enterSelectionMode,
+    handleOpenItemAddress,
+    handleDeleteItem,
+    handleCopyBarcode,
+    openManualForm,
+    handleCompareSefaz,
   };
+
+  const listExtraData = useMemo(
+    () => ({ selectionMode, selectedIds }),
+    [selectionMode, selectedIds]
+  );
+
+  const keyExtractor = useCallback((it) => String(it.id), []);
+
+  const renderInventoryCard = useCallback(
+    ({ item }) => (
+      <InventoryCard
+        item={item}
+        selectionMode={selectionMode}
+        isSelected={selectionMode && selectedIds.has(String(item.id))}
+        callbacksRef={cardCallbacksRef}
+      />
+    ),
+    [selectionMode, selectedIds]
+  );
 
   return (
     <SafeAreaView style={styles.container} edges={['top']}>
@@ -1354,73 +1371,6 @@ export default function InventoryScreen({ navigation, route }) {
         </TouchableOpacity>
       </View>
 
-      {/* Barra discreta de status da Pasta JSON Automática */}
-      <TouchableOpacity
-        style={[
-          styles.autoBackupStrip,
-          autoBackup.enabled && !autoBackup.lastError && styles.autoBackupStripActive,
-          autoBackup.enabled && autoBackup.lastError && styles.autoBackupStripError,
-        ]}
-        activeOpacity={0.82}
-        onPress={() => setAutoBackupModalVisible(true)}
-      >
-        {autoBackup.syncing ? (
-          <ActivityIndicator size="small" color={colors.primaryDark} />
-        ) : (
-          <Ionicons
-            name={
-              !autoBackup.enabled
-                ? 'folder-open-outline'
-                : autoBackup.lastError
-                  ? 'alert-circle'
-                  : 'checkmark-circle'
-            }
-            size={16}
-            color={
-              !autoBackup.enabled
-                ? colors.textSecondary
-                : autoBackup.lastError
-                  ? colors.red
-                  : colors.primaryDark
-            }
-          />
-        )}
-        <Text
-          style={[
-            styles.autoBackupStripText,
-            autoBackup.enabled && !autoBackup.lastError && { color: colors.primaryDark },
-            autoBackup.enabled && autoBackup.lastError && { color: colors.red },
-          ]}
-          numberOfLines={1}
-        >
-          {autoBackup.syncing
-            ? `Atualizando ${autoBackup.fileName || DEFAULT_INVENTORY_JSON_FILENAME}...`
-            : !autoBackup.enabled
-              ? 'Pasta JSON automática: Desativada'
-              : autoBackup.lastError
-                ? 'Erro no JSON automático • Toque para corrigir'
-                : `JSON auto: ${autoBackup.folderLabel || 'Pasta do celular'}${
-                    autoBackup.lastSyncedAt ? ` • ${formatSyncTimeLabel(autoBackup.lastSyncedAt)}` : ''
-                  }`}
-        </Text>
-        <View
-          style={[
-            styles.autoBackupStripPill,
-            autoBackup.enabled && !autoBackup.lastError && { backgroundColor: colors.primary },
-            autoBackup.enabled && autoBackup.lastError && { backgroundColor: colors.red },
-          ]}
-        >
-          <Text
-            style={[
-              styles.autoBackupStripPillText,
-              autoBackup.enabled && { color: colors.white },
-            ]}
-          >
-            {autoBackup.enabled ? (autoBackup.lastError ? 'Corrigir' : 'Configurar') : 'Ativar'}
-          </Text>
-        </View>
-      </TouchableOpacity>
-
       {/* Filtros de Categoria */}
       <View style={{ flexShrink: 0 }}>
         <ScrollView
@@ -1444,12 +1394,79 @@ export default function InventoryScreen({ navigation, route }) {
         </ScrollView>
       </View>
 
+      {/* Barra de Seleção Múltipla (para exclusão em lote) */}
+      {allInventory.length > 0 && (
+        selectionMode ? (
+          <View style={styles.selectionToolbar}>
+            <View style={styles.selectionToolbarLeft}>
+              <Ionicons name="checkbox" size={17} color={colors.red} />
+              <Text style={styles.selectionCountText} numberOfLines={1}>
+                {selectedCount} selecionado(s)
+              </Text>
+            </View>
+            <View style={styles.selectionToolbarActions}>
+              <TouchableOpacity
+                style={[styles.selectionToolBtn, allVisibleSelected && styles.selectionToolBtnActive]}
+                onPress={toggleSelectAllVisible}
+              >
+                <Ionicons
+                  name={allVisibleSelected ? 'checkbox' : 'square-outline'}
+                  size={15}
+                  color={allVisibleSelected ? colors.white : colors.primaryDark}
+                />
+                <Text
+                  style={[
+                    styles.selectionToolBtnText,
+                    allVisibleSelected && { color: colors.white },
+                  ]}
+                >
+                  {allVisibleSelected
+                    ? 'Desmarcar'
+                    : `Todos (${visibleIds.length})`}
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.selectionCancelBtn}
+                onPress={exitSelectionMode}
+              >
+                <Text style={styles.selectionCancelBtnText}>Cancelar</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        ) : (
+          <View style={styles.listToolbarRow}>
+            <Text style={styles.listToolbarCount} numberOfLines={1}>
+              {hasActiveFilter
+                ? `${summary.items.length} de ${allInventory.length} produto(s)`
+                : `${allInventory.length} produto(s) no estoque`}
+            </Text>
+            <TouchableOpacity
+              style={styles.enterSelectBtn}
+              onPress={() => enterSelectionMode()}
+            >
+              <Ionicons name="checkbox-outline" size={15} color={colors.red} />
+              <Text style={styles.enterSelectBtnText}>Selecionar</Text>
+            </TouchableOpacity>
+          </View>
+        )
+      )}
+
       {/* Lista do Inventário */}
       <FlatList
         data={summary.items}
-        keyExtractor={(it) => String(it.id)}
+        keyExtractor={keyExtractor}
+        extraData={listExtraData}
         renderItem={renderInventoryCard}
-        contentContainerStyle={styles.listContent}
+        initialNumToRender={10}
+        maxToRenderPerBatch={8}
+        updateCellsBatchingPeriod={40}
+        windowSize={7}
+        removeClippedSubviews={Platform.OS === 'android'}
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={[
+          styles.listContent,
+          selectionMode && { paddingBottom: Math.max(96, insets.bottom + 84) },
+        ]}
         ListEmptyComponent={
           <View style={styles.emptyBox}>
             <Ionicons name="cube-outline" size={46} color={colors.textTertiary} />
@@ -1464,62 +1481,88 @@ export default function InventoryScreen({ navigation, route }) {
         }
       />
 
-      {/* Botão Flutuante + (Speed-Dial: Escanear Código / Cadastrar Produto) */}
-      {fabOpen && (
-        <TouchableOpacity
-          style={styles.fabBackdrop}
-          activeOpacity={1}
-          onPress={() => setFabOpen(false)}
-        />
-      )}
-      {fabOpen && (
-        <View style={styles.fabMenu}>
+      {/* Barra Inferior Fixa de Exclusão em Lote (ativa no modo seleção) */}
+      {selectionMode ? (
+        <View style={[styles.bulkDeleteBar, { paddingBottom: Math.max(12, insets.bottom + 8) }]}>
           <TouchableOpacity
-            style={styles.fabMenuItem}
+            style={[
+              styles.bulkDeleteBtn,
+              selectedCount === 0 && styles.bulkDeleteBtnDisabled,
+            ]}
+            disabled={selectedCount === 0}
             activeOpacity={0.85}
-            onPress={() => {
-              setFabOpen(false);
-              openScanner();
-            }}
+            onPress={handleDeleteSelected}
           >
-            <View style={[styles.fabMenuIcon, { backgroundColor: colors.primaryDark }]}>
-              <Ionicons name="camera" size={18} color={colors.white} />
-            </View>
-            <Text style={styles.fabMenuLabel}>Escanear Código</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={styles.fabMenuItem}
-            activeOpacity={0.85}
-            onPress={() => {
-              setFabOpen(false);
-              openManualForm(null);
-            }}
-          >
-            <View style={[styles.fabMenuIcon, { backgroundColor: colors.primary }]}>
-              <Ionicons name="add-circle" size={18} color={colors.white} />
-            </View>
-            <Text style={styles.fabMenuLabel}>Cadastrar Produto</Text>
+            <Ionicons name="trash" size={18} color={colors.white} />
+            <Text style={styles.bulkDeleteBtnText}>
+              {selectedCount === 0
+                ? 'Selecione itens para apagar'
+                : selectedCount >= allInventory.length
+                  ? `Apagar Todos os Itens (${selectedCount})`
+                  : `Apagar Selecionados (${selectedCount})`}
+            </Text>
           </TouchableOpacity>
         </View>
+      ) : (
+        <>
+          {/* Botão Flutuante + (Speed-Dial: Escanear Código / Cadastrar Produto) */}
+          {fabOpen && (
+            <TouchableOpacity
+              style={styles.fabBackdrop}
+              activeOpacity={1}
+              onPress={() => setFabOpen(false)}
+            />
+          )}
+          {fabOpen && (
+            <View style={styles.fabMenu}>
+              <TouchableOpacity
+                style={styles.fabMenuItem}
+                activeOpacity={0.85}
+                onPress={() => {
+                  setFabOpen(false);
+                  openScanner();
+                }}
+              >
+                <View style={[styles.fabMenuIcon, { backgroundColor: colors.primaryDark }]}>
+                  <Ionicons name="camera" size={18} color={colors.white} />
+                </View>
+                <Text style={styles.fabMenuLabel}>Escanear Código</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.fabMenuItem}
+                activeOpacity={0.85}
+                onPress={() => {
+                  setFabOpen(false);
+                  openManualForm(null);
+                }}
+              >
+                <View style={[styles.fabMenuIcon, { backgroundColor: colors.primary }]}>
+                  <Ionicons name="add-circle" size={18} color={colors.white} />
+                </View>
+                <Text style={styles.fabMenuLabel}>Cadastrar Produto</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+          <TouchableOpacity
+            style={styles.fabButton}
+            activeOpacity={0.88}
+            accessibilityLabel={fabOpen ? 'Fechar ações rápidas' : 'Adicionar ou escanear produto'}
+            onPress={() => setFabOpen((v) => !v)}
+          >
+            <Ionicons name={fabOpen ? 'close' : 'add'} size={28} color={colors.white} />
+          </TouchableOpacity>
+        </>
       )}
-      <TouchableOpacity
-        style={styles.fabButton}
-        activeOpacity={0.88}
-        accessibilityLabel={fabOpen ? 'Fechar ações rápidas' : 'Adicionar ou escanear produto'}
-        onPress={() => setFabOpen((v) => !v)}
-      >
-        <Ionicons name={fabOpen ? 'close' : 'add'} size={28} color={colors.white} />
-      </TouchableOpacity>
 
       {/* MODAL 1: ESCÂNER DE CÓDIGO DE BARRAS AO VIVO + RESULTADO MULTI-FONTES */}
       <Modal visible={scannerVisible} animationType="slide" onRequestClose={() => setScannerVisible(false)}>
         <View style={styles.camContainer}>
-          {Platform.OS !== 'web' && permission?.granted ? (
+          {scannerVisible && Platform.OS !== 'web' && permission?.granted ? (
             <CameraView
               style={StyleSheet.absoluteFillObject}
               facing="back"
-              enableTorch={torch}
-              active={!scanResult && !manualCodeVisible}
+              enableTorch={torch && !scanResult && !scanLoading && !manualCodeVisible}
+              active={!scanResult && !scanLoading && !manualCodeVisible}
               barcodeScannerSettings={{
                 barcodeTypes: ['ean13', 'ean8', 'upc_a', 'upc_e', 'code128', 'qr'],
               }}
@@ -2130,194 +2173,12 @@ export default function InventoryScreen({ navigation, route }) {
               <Ionicons name="code-slash-outline" size={20} color="#6D28D9" />
               <View style={{ flex: 1 }}>
                 <Text style={styles.exportOptTitle}>Dados JSON do Estoque (.json)</Text>
-                <Text style={styles.exportOptSub}>Exportação avulsa no formato boalista.inventory.v1</Text>
+                <Text style={styles.exportOptSub}>Exportação avulsa para compartilhar</Text>
               </View>
               <Ionicons name="chevron-forward" size={18} color={colors.textTertiary} />
             </TouchableOpacity>
 
-            <TouchableOpacity
-              style={[
-                styles.exportOptionBtn,
-                { borderColor: colors.primary, backgroundColor: colors.primaryTint },
-              ]}
-              disabled={exporting}
-              onPress={() => {
-                setExportModalVisible(false);
-                setAutoBackupModalVisible(true);
-              }}
-            >
-              <Ionicons name="folder-open" size={20} color={colors.primaryDark} />
-              <View style={{ flex: 1 }}>
-                <Text style={[styles.exportOptTitle, { color: colors.primaryDark }]}>
-                  Pasta JSON Automática (outros apps)
-                </Text>
-                <Text style={styles.exportOptSub}>
-                  {autoBackup.enabled
-                    ? `Ativa em ${autoBackup.folderLabel || 'Pasta do celular'}`
-                    : 'Salva sozinho a cada produto adicionado ou editado'}
-                </Text>
-              </View>
-              <Ionicons name="chevron-forward" size={18} color={colors.primaryDark} />
-            </TouchableOpacity>
-
             {exporting && <ActivityIndicator color={colors.primary} style={{ marginTop: 8 }} />}
-          </View>
-        </View>
-      </Modal>
-
-      {/* MODAL 7: PASTA JSON AUTOMÁTICA DO ESTOQUE (ANDROID SAF) */}
-      <Modal
-        visible={autoBackupModalVisible}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setAutoBackupModalVisible(false)}
-      >
-        <View style={styles.modalOverlay}>
-          <View style={[styles.modalCard, { maxHeight: '88%', paddingBottom: modalBottomPad }]}>
-            <View style={styles.modalHeader}>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.modalTitle}>Pasta JSON Automática</Text>
-                <Text style={{ fontSize: 12, color: colors.textSecondary }}>
-                  Espelha somente o estoque em {DEFAULT_INVENTORY_JSON_FILENAME}
-                </Text>
-              </View>
-              <TouchableOpacity onPress={() => setAutoBackupModalVisible(false)}>
-                <Ionicons name="close" size={24} color={colors.textSecondary} />
-              </TouchableOpacity>
-            </View>
-
-            <ScrollView showsVerticalScrollIndicator={false}>
-              <View style={styles.autoBackupInfoBox}>
-                <Ionicons name="information-circle-outline" size={18} color={colors.primaryDark} />
-                <Text style={styles.autoBackupInfoText}>
-                  Escolha uma pasta pública do celular (ex.: Documentos/BoaLista). Sempre que você adicionar, editar, alterar quantidade ou apagar um produto, o arquivo JSON é atualizado automaticamente — acessível por outros apps e preservado mesmo se o BoaLista for desinstalado.
-                </Text>
-              </View>
-
-              {!autoBackup.enabled ? (
-                isInventoryAutoBackupSupported() ? (
-                  <View style={{ gap: 10 }}>
-                    <TouchableOpacity
-                      style={[styles.saveBtn, { paddingVertical: 13 }]}
-                      disabled={autoBackupBusy}
-                      onPress={handlePickAutoBackupFolder}
-                    >
-                      {autoBackupBusy ? (
-                        <ActivityIndicator size="small" color={colors.white} />
-                      ) : (
-                        <>
-                          <Ionicons name="folder-open" size={18} color={colors.white} />
-                          <Text style={styles.saveBtnText}>Escolher Pasta no Celular</Text>
-                        </>
-                      )}
-                    </TouchableOpacity>
-                    <Text style={styles.autoBackupHint}>
-                      Dica: no Android, escolha ou crie uma subpasta dentro de Documentos ou Download (o sistema não libera a raiz de Download).
-                    </Text>
-                  </View>
-                ) : (
-                  <View style={{ gap: 10 }}>
-                    <View style={styles.autoBackupDetailCard}>
-                      <Text style={styles.autoBackupDetailValue}>
-                        A sincronização contínua em pasta pública usa o seletor nativo Android (SAF) e fica disponível no aplicativo Android.
-                      </Text>
-                    </View>
-                    <TouchableOpacity
-                      style={[styles.saveBtn, { paddingVertical: 13 }]}
-                      disabled={exporting}
-                      onPress={() => {
-                        setAutoBackupModalVisible(false);
-                        handleExport('json');
-                      }}
-                    >
-                      <Ionicons name="download-outline" size={18} color={colors.white} />
-                      <Text style={styles.saveBtnText}>Baixar {DEFAULT_INVENTORY_JSON_FILENAME}</Text>
-                    </TouchableOpacity>
-                  </View>
-                )
-              ) : (
-                <View style={{ gap: 10 }}>
-                  <View style={styles.autoBackupDetailCard}>
-                    <View style={styles.autoBackupDetailRow}>
-                      <Text style={styles.autoBackupDetailLabel}>Pasta</Text>
-                      <Text style={styles.autoBackupDetailValue} numberOfLines={2}>
-                        {autoBackup.folderLabel || 'Pasta do celular'}
-                      </Text>
-                    </View>
-                    <View style={styles.autoBackupDetailRow}>
-                      <Text style={styles.autoBackupDetailLabel}>Arquivo</Text>
-                      <Text style={styles.autoBackupDetailValue}>
-                        {autoBackup.fileName || DEFAULT_INVENTORY_JSON_FILENAME}
-                      </Text>
-                    </View>
-                    <View style={styles.autoBackupDetailRow}>
-                      <Text style={styles.autoBackupDetailLabel}>Último salvamento</Text>
-                      <Text style={styles.autoBackupDetailValue}>
-                        {autoBackup.lastSyncedAt
-                          ? `${formatSyncTimeLabel(autoBackup.lastSyncedAt)} • ${
-                              autoBackup.lastItemCount ?? 0
-                            } prod. • ${((Number(autoBackup.lastBytes) || 0) / 1024)
-                              .toFixed(1)
-                              .replace('.', ',')} KB`
-                          : 'Aguardando'}
-                      </Text>
-                    </View>
-                    {autoBackup.lastError ? (
-                      <View style={styles.autoBackupErrorBox}>
-                        <Ionicons name="warning" size={15} color={colors.red} />
-                        <Text style={styles.autoBackupErrorText}>{autoBackup.lastError}</Text>
-                      </View>
-                    ) : null}
-                  </View>
-
-                  <TouchableOpacity
-                    style={[styles.saveBtn, { paddingVertical: 12 }]}
-                    disabled={autoBackupBusy}
-                    onPress={handleSyncAutoBackupNow}
-                  >
-                    {autoBackupBusy ? (
-                      <ActivityIndicator size="small" color={colors.white} />
-                    ) : (
-                      <>
-                        <Ionicons name="sync" size={18} color={colors.white} />
-                        <Text style={styles.saveBtnText}>Atualizar Arquivo Agora</Text>
-                      </>
-                    )}
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    style={styles.autoBackupSecondaryBtn}
-                    disabled={autoBackupBusy}
-                    onPress={handlePickAutoBackupFolder}
-                  >
-                    <Ionicons name="folder-outline" size={18} color={colors.primaryDark} />
-                    <Text style={styles.autoBackupSecondaryBtnText}>Trocar Pasta</Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    style={styles.autoBackupSecondaryBtn}
-                    disabled={autoBackupBusy}
-                    onPress={handleRestoreFromAutoBackup}
-                  >
-                    <Ionicons name="cloud-upload-outline" size={18} color={colors.blue} />
-                    <Text style={[styles.autoBackupSecondaryBtnText, { color: colors.blue }]}>
-                      Restaurar Estoque deste JSON
-                    </Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    style={[styles.autoBackupSecondaryBtn, { borderColor: colors.redLight, backgroundColor: '#FEF2F2' }]}
-                    disabled={autoBackupBusy}
-                    onPress={handleDisableAutoBackup}
-                  >
-                    <Ionicons name="power-outline" size={18} color={colors.red} />
-                    <Text style={[styles.autoBackupSecondaryBtnText, { color: colors.red }]}>
-                      Desativar Pasta Automática
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-              )}
-            </ScrollView>
           </View>
         </View>
       </Modal>
@@ -3068,123 +2929,143 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#92400E',
   },
-  autoBackupStrip: {
+  listToolbarRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 7,
-    marginHorizontal: 14,
-    marginTop: 8,
+    justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingTop: 4,
+    paddingBottom: 2,
+    gap: 8,
+  },
+  listToolbarCount: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.textSecondary,
+  },
+  enterSelectBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
     paddingHorizontal: 10,
-    paddingVertical: 7,
-    borderRadius: radius.md,
-    backgroundColor: colors.white,
-    borderWidth: 1,
-    borderColor: colors.cardBorder,
-  },
-  autoBackupStripActive: {
-    backgroundColor: '#ECFDF5',
-    borderColor: '#A7F3D0',
-  },
-  autoBackupStripError: {
+    paddingVertical: 5,
+    borderRadius: radius.full,
     backgroundColor: '#FEF2F2',
+    borderWidth: 1,
     borderColor: '#FECACA',
   },
-  autoBackupStripText: {
-    flex: 1,
-    fontSize: 11.5,
-    fontWeight: '700',
-    color: colors.textSecondary,
-  },
-  autoBackupStripPill: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: radius.full,
-    backgroundColor: colors.grayBackground,
-  },
-  autoBackupStripPillText: {
-    fontSize: 10.5,
-    fontWeight: '800',
-    color: colors.textPrimary,
-  },
-  autoBackupInfoBox: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 8,
-    backgroundColor: colors.primaryTint,
-    borderWidth: 1,
-    borderColor: '#BBF7D0',
-    borderRadius: radius.md,
-    padding: 10,
-    marginBottom: 12,
-  },
-  autoBackupInfoText: {
-    flex: 1,
+  enterSelectBtnText: {
     fontSize: 12,
-    lineHeight: 17,
-    color: colors.primaryDark,
-    fontWeight: '600',
+    fontWeight: '800',
+    color: colors.red,
   },
-  autoBackupHint: {
-    fontSize: 11.5,
-    lineHeight: 16,
-    color: colors.textSecondary,
-    textAlign: 'center',
-  },
-  autoBackupDetailCard: {
-    backgroundColor: colors.grayBackground,
-    borderRadius: radius.md,
-    padding: 12,
-    gap: 8,
-    borderWidth: 1,
-    borderColor: colors.cardBorder,
-  },
-  autoBackupDetailRow: {
+  selectionToolbar: {
     flexDirection: 'row',
+    alignItems: 'center',
     justifyContent: 'space-between',
-    alignItems: 'flex-start',
-    gap: 10,
+    marginHorizontal: 14,
+    marginTop: 6,
+    marginBottom: 2,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: radius.md,
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    gap: 8,
   },
-  autoBackupDetailLabel: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.textSecondary,
-  },
-  autoBackupDetailValue: {
+  selectionToolbarLeft: {
     flex: 1,
-    textAlign: 'right',
-    fontSize: 12,
-    fontWeight: '800',
-    color: colors.textPrimary,
-  },
-  autoBackupErrorBox: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    backgroundColor: '#FEF2F2',
-    borderRadius: radius.sm,
-    padding: 8,
-    marginTop: 2,
+    minWidth: 0,
   },
-  autoBackupErrorText: {
+  selectionCountText: {
     flex: 1,
+    fontSize: 12.5,
+    fontWeight: '800',
+    color: colors.redDark,
+  },
+  selectionToolbarActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 0,
+  },
+  selectionToolBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: radius.full,
+    backgroundColor: colors.white,
+    borderWidth: 1,
+    borderColor: colors.primary,
+  },
+  selectionToolBtnActive: {
+    backgroundColor: colors.primary,
+    borderColor: colors.primary,
+  },
+  selectionToolBtnText: {
+    fontSize: 11.5,
+    fontWeight: '800',
+    color: colors.primaryDark,
+  },
+  selectionCancelBtn: {
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: radius.full,
+    backgroundColor: colors.white,
+    borderWidth: 1,
+    borderColor: colors.cardBorder,
+  },
+  selectionCancelBtnText: {
     fontSize: 11.5,
     fontWeight: '700',
-    color: colors.red,
+    color: colors.textSecondary,
   },
-  autoBackupSecondaryBtn: {
+  cardSelected: {
+    borderColor: colors.red,
+    borderWidth: 1.5,
+    backgroundColor: '#FFF5F5',
+  },
+  selectCheckboxWrap: {
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingTop: 2,
+  },
+  bulkDeleteBar: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: colors.white,
+    paddingHorizontal: 14,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: colors.cardBorder,
+    zIndex: 25,
+    elevation: 10,
+    ...shadows.large,
+  },
+  bulkDeleteBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 7,
-    paddingVertical: 11,
+    gap: 8,
+    backgroundColor: colors.red,
+    paddingVertical: 13,
     borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.cardBorder,
-    backgroundColor: colors.white,
   },
-  autoBackupSecondaryBtnText: {
-    fontSize: 13,
-    fontWeight: '800',
-    color: colors.primaryDark,
+  bulkDeleteBtnDisabled: {
+    backgroundColor: '#FCA5A5',
+  },
+  bulkDeleteBtnText: {
+    fontSize: 14,
+    fontWeight: '900',
+    color: colors.white,
   },
 });

@@ -42,7 +42,7 @@ import ScrapeProgressCard from '../components/ScrapeProgressCard';
 import StoreAddressModal from '../components/StoreAddressModal';
 
 export default function DealsScreen({ navigation }) {
-  const { state } = useAppDatabase();
+  const { state } = useAppDatabase(['prices', 'stores', 'coupons', 'customProducts', 'settings']);
   const userLoc = state.settings?.userLocation || null;
   const savedCity = state.settings?.selectedCity || 'Todas';
   const [selectedDealModal, setSelectedDealModal] = useState(null);
@@ -392,34 +392,37 @@ export default function DealsScreen({ navigation }) {
       {/* Header Verde Modernizado */}
       <View style={styles.header}>
         <View style={styles.headerRow}>
-          <View>
-            <Text style={styles.headerBrand}>BoaLista</Text>
-            <Text style={styles.headerSub}>
-              {userLoc?.city
-                ? `${userLoc.city} - ${userLoc.state} • OFFLINE + RASPAGEM`
-                : 'OFERTAS • 100% OFFLINE'}
-            </Text>
-          </View>
+          <Text style={styles.headerBrand} numberOfLines={1}>
+            BoaLista
+          </Text>
           <View style={styles.headerActions}>
             <TouchableOpacity
               style={styles.scrapeBtn}
               onPress={() => setScrapeModalVisible(true)}
             >
-              <Ionicons name="cloud-download-outline" size={16} color={colors.white} />
-              <Text style={styles.scrapeBtnText}>Raspar</Text>
+              <Ionicons name="cloud-download-outline" size={15} color={colors.white} />
+              <Text style={styles.scrapeBtnText} numberOfLines={1}>
+                Raspar
+              </Text>
             </TouchableOpacity>
             <TouchableOpacity
               style={styles.cityPill}
               onPress={() => setCityModalVisible(true)}
             >
               <Ionicons name="location" size={14} color={colors.primaryDark} />
-              <Text style={styles.cityPillText} numberOfLines={1}>
+              <Text style={styles.cityPillText} numberOfLines={1} ellipsizeMode="tail">
                 {city === 'Todas' ? 'Localizar' : city}
               </Text>
               <Ionicons name="chevron-down" size={14} color={colors.primaryDark} />
             </TouchableOpacity>
           </View>
         </View>
+
+        <Text style={styles.headerSub} numberOfLines={1} ellipsizeMode="tail">
+          {userLoc?.city
+            ? `${userLoc.city} - ${userLoc.state} • OFFLINE + RASPAGEM`
+            : 'OFERTAS • 100% OFFLINE'}
+        </Text>
 
         <View style={styles.searchWrap}>
           <Ionicons name="search" size={18} color={colors.textSecondary} />
@@ -876,33 +879,40 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 12,
+    gap: 8,
+    marginBottom: 4,
   },
   headerBrand: {
     fontSize: 22,
     fontWeight: '900',
     color: colors.white,
     letterSpacing: -0.4,
+    flexShrink: 0,
   },
   headerSub: {
     fontSize: 11,
     fontWeight: '700',
     color: colors.primarySoft,
     letterSpacing: 0.4,
+    marginBottom: 10,
   },
   headerActions: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    justifyContent: 'flex-end',
+    gap: 6,
+    minWidth: 0,
   },
   scrapeBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
+    gap: 4,
     backgroundColor: colors.primaryDark,
-    paddingHorizontal: 10,
+    paddingHorizontal: 9,
     paddingVertical: 7,
     borderRadius: radius.full,
+    flexShrink: 0,
   },
   scrapeBtnText: {
     color: colors.white,
@@ -914,15 +924,18 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 4,
     backgroundColor: colors.white,
-    paddingHorizontal: 10,
+    paddingHorizontal: 9,
     paddingVertical: 7,
     borderRadius: radius.full,
-    maxWidth: 145,
+    flexShrink: 1,
+    minWidth: 0,
+    maxWidth: 155,
   },
   cityPillText: {
     color: colors.primaryDark,
     fontSize: 12,
     fontWeight: '700',
+    flexShrink: 1,
   },
   searchWrap: {
     flexDirection: 'row',

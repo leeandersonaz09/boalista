@@ -19,17 +19,14 @@ import {
   upsertInventoryItemSafely,
   findUnbarcodedInventoryMatch,
   syncCatalogAndListsWithInventoryItem,
+  removeInventoryItemsByIds,
+  mergeImportedInventoryItems,
   buildSeedInventory,
   getAvailableCities,
   compareShopListAcrossStores,
   normalizeText,
 } from './catalogEngine';
 import { migrateAppStateInventory } from './inventoryMigrationService';
-import {
-  loadInventoryAutoBackupConfig,
-  scheduleInventoryAutoBackup,
-  parseInventoryJsonPayload,
-} from './inventoryAutoBackupService';
 import { formatStoreFullAddress, haversineMeters } from './locationService';
 import { STORE_GROUPS, SEED_STORES, buildSeedCoupons } from '../data/seedData';
 import { hashBarcodeBoaLista, normalizeBarcode } from '../utils/barcodeCrypto';
@@ -45,6 +42,57 @@ let appState = createInitialAppState();
 let initialized = false;
 let initPromise = null;
 const listeners = new Set();
+
+// Índices O(1) de estoque (invalidados automaticamente quando a referência de inventory muda)
+let invIndexRef = null;
+let invBarcodeMap = null;
+let invIdMap = null;
+
+function invalidateInventoryIndexes() {
+  invIndexRef = null;
+}
+
+function ensureInventoryIndexes() {
+  const list = appState?.inventory || [];
+  if (invIndexRef === list && invBarcodeMap && invIdMap) return;
+  const barMap = new Map();
+  const idMap = new Map();
+  for (let i = 0; i < list.length; i++) {
+    const it = list[i];
+    if (!it) continue;
+    if (it.id !== undefined && it.id !== null) {
+      idMap.set(String(it.id), it);
+    }
+    const clean = normalizeBarcode(it.barcode || '');
+    if (clean && !barMap.has(clean)) {
+      barMap.set(clean, it);
+    }
+  }
+  invIndexRef = list;
+  invBarcodeMap = barMap;
+  invIdMap = idMap;
+}
+
+// Fila single-flight coalescida para persistência em disco sem travar a UI
+let persistTimer = null;
+let persistDirty = false;
+let persistQueue = Promise.resolve();
+let appStateSubRegistered = false;
+
+function registerBackgroundFlushListener() {
+  if (appStateSubRegistered || Platform.OS === 'web' || Platform.OS === 'node') return;
+  appStateSubRegistered = true;
+  try {
+    const { AppState } = require('react-native');
+    if (AppState && typeof AppState.addEventListener === 'function') {
+      AppState.addEventListener('change', (next) => {
+        if (next === 'background' || next === 'inactive') {
+          flushDiskPersist();
+        }
+      });
+    }
+  } catch (e) {}
+}
 
 function notifyListeners() {
   for (const cb of listeners) {
@@ -68,100 +116,6 @@ async function openNativeSqlite() {
         val TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
-      CREATE TABLE IF NOT EXISTS local_stores (
-        id INTEGER PRIMARY KEY,
-        group_id TEXT,
-        group_name TEXT,
-        branch_name TEXT,
-        city TEXT,
-        state TEXT,
-        distance_meters REAL,
-        is_online INTEGER,
-        is_favorite INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS local_prices (
-        id INTEGER PRIMARY KEY,
-        product_id INTEGER,
-        store_id INTEGER,
-        value REAL,
-        original_value REAL,
-        source TEXT,
-        description TEXT,
-        updated_at INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS local_shoplists (
-        id INTEGER PRIMARY KEY,
-        name TEXT,
-        icon_id INTEGER,
-        items_json TEXT,
-        updated_at INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS local_purchases (
-        id INTEGER PRIMARY KEY,
-        name TEXT,
-        store_id INTEGER,
-        items_json TEXT,
-        created_at INTEGER,
-        finalized_at INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS local_coupons (
-        id TEXT PRIMARY KEY NOT NULL,
-        group_id TEXT,
-        store_name TEXT,
-        title TEXT,
-        description TEXT,
-        discount_label TEXT,
-        code TEXT,
-        url TEXT,
-        valid_until TEXT,
-        source_name TEXT,
-        source_type TEXT,
-        city TEXT,
-        state TEXT,
-        updated_at INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS local_invoices (
-        id TEXT PRIMARY KEY NOT NULL,
-        access_key TEXT,
-        model TEXT,
-        number TEXT,
-        series TEXT,
-        store_name TEXT,
-        cnpj TEXT,
-        group_id TEXT,
-        city TEXT,
-        state TEXT,
-        issue_date TEXT,
-        issue_time TEXT,
-        total_value REAL,
-        subtotal_value REAL,
-        discount_value REAL,
-        payment_method TEXT,
-        category TEXT,
-        items_count INTEGER,
-        items_json TEXT,
-        qr_url TEXT,
-        notes TEXT,
-        source_status TEXT,
-        created_at INTEGER,
-        updated_at INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS local_inventory (
-        id TEXT PRIMARY KEY NOT NULL,
-        barcode TEXT,
-        name TEXT,
-        brand TEXT,
-        image_url TEXT,
-        quantity TEXT,
-        categories TEXT,
-        price REAL,
-        stock_qty INTEGER,
-        lowest_sefaz_price REAL,
-        best_sefaz_store TEXT,
-        notes TEXT,
-        created_at INTEGER,
-        updated_at INTEGER
-      );
     `);
     return sqliteDb;
   } catch (err) {
@@ -169,173 +123,64 @@ async function openNativeSqlite() {
   }
 }
 
-async function persistState(nextState, options = {}) {
-  const inventoryChanged = appState?.inventory !== nextState?.inventory;
-  appState = nextState;
-  notifyListeners();
-
-  if (inventoryChanged && !options.skipAutoBackup) {
-    try {
-      scheduleInventoryAutoBackup(appState.inventory || []);
-    } catch (e) {}
+function flushDiskPersist() {
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
   }
+  if (!persistDirty) return persistQueue;
+  persistDirty = false;
+  const snapshot = appState;
 
-  const serialized = JSON.stringify(appState);
-  try {
-    await AsyncStorage.setItem(STORAGE_KEY, serialized);
-  } catch (e) {
-    // fallback silencioso
-  }
-
-  const db = await openNativeSqlite();
-  if (db) {
+  const run = async () => {
+    let serialized;
     try {
-      const now = Date.now();
-      await db.runAsync(
-        'INSERT OR REPLACE INTO app_kv (key, val, updated_at) VALUES (?, ?, ?)',
-        [STORAGE_KEY, serialized, now]
-      );
-      await db.withTransactionAsync(async () => {
-        await db.runAsync('DELETE FROM local_stores');
-        for (const s of appState.stores) {
-          await db.runAsync(
-            'INSERT INTO local_stores (id, group_id, group_name, branch_name, city, state, distance_meters, is_online, is_favorite) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-            [
-              s.id,
-              s.groupId,
-              s.groupName,
-              s.branchName,
-              s.city || '',
-              s.state || '',
-              s.distanceMeters,
-              s.isOnline ? 1 : 0,
-              s.isFavorite ? 1 : 0,
-            ]
-          );
-        }
-
-        await db.runAsync('DELETE FROM local_prices');
-        for (const p of appState.prices) {
-          await db.runAsync(
-            'INSERT INTO local_prices (id, product_id, store_id, value, original_value, source, description, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            [
-              p.id,
-              p.productId,
-              p.storeId,
-              p.value,
-              p.originalValue,
-              p.source || 'user',
-              p.description || '',
-              p.updatedAt,
-            ]
-          );
-        }
-
-        await db.runAsync('DELETE FROM local_shoplists');
-        for (const l of appState.shoplists) {
-          await db.runAsync(
-            'INSERT INTO local_shoplists (id, name, icon_id, items_json, updated_at) VALUES (?, ?, ?, ?, ?)',
-            [l.id, l.name, l.iconId || 1, JSON.stringify(l.items || []), l.updatedAt || now]
-          );
-        }
-
-        await db.runAsync('DELETE FROM local_purchases');
-        for (const pu of appState.purchases) {
-          await db.runAsync(
-            'INSERT INTO local_purchases (id, name, store_id, items_json, created_at, finalized_at) VALUES (?, ?, ?, ?, ?, ?)',
-            [
-              pu.id,
-              pu.name,
-              pu.storeId,
-              JSON.stringify(pu.items || []),
-              pu.createdAt || now,
-              pu.finalizedAt || null,
-            ]
-          );
-        }
-
-        await db.runAsync('DELETE FROM local_coupons');
-        for (const c of appState.coupons || []) {
-          await db.runAsync(
-            'INSERT OR REPLACE INTO local_coupons (id, group_id, store_name, title, description, discount_label, code, url, valid_until, source_name, source_type, city, state, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-            [
-              String(c.id),
-              c.groupId || 'outras',
-              c.storeName || '',
-              c.title || '',
-              c.description || '',
-              c.discountLabel || '',
-              c.code || null,
-              c.url || '',
-              c.validUntil || '',
-              c.sourceName || '',
-              c.sourceType || 'seed',
-              c.city || '',
-              c.state || '',
-              c.updatedAt || now,
-            ]
-          );
-        }
-
-        await db.runAsync('DELETE FROM local_invoices');
-        for (const inv of appState.invoices || []) {
-          await db.runAsync(
-            'INSERT OR REPLACE INTO local_invoices (id, access_key, model, number, series, store_name, cnpj, group_id, city, state, issue_date, issue_time, total_value, subtotal_value, discount_value, payment_method, category, items_count, items_json, qr_url, notes, source_status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-            [
-              String(inv.id),
-              inv.accessKey || '',
-              inv.model || 'NFC-e',
-              inv.number || '',
-              inv.series || '',
-              inv.storeName || '',
-              inv.cnpj || '',
-              inv.groupId || 'outras',
-              inv.city || '',
-              inv.state || '',
-              inv.issueDate || '',
-              inv.issueTime || '',
-              Number(inv.totalValue) || 0,
-              Number(inv.subtotalValue ?? inv.totalValue) || 0,
-              Number(inv.discountValue) || 0,
-              inv.paymentMethod || '',
-              inv.category || 'Supermercado',
-              Number(inv.itemsCount) || (Array.isArray(inv.items) ? inv.items.length : 0),
-              JSON.stringify(inv.items || []),
-              inv.qrUrl || '',
-              inv.notes || '',
-              inv.sourceStatus || 'manual',
-              inv.createdAt || now,
-              inv.updatedAt || now,
-            ]
-          );
-        }
-
-        await db.runAsync('DELETE FROM local_inventory');
-        for (const item of appState.inventory || []) {
-          await db.runAsync(
-            'INSERT OR REPLACE INTO local_inventory (id, barcode, name, brand, image_url, quantity, categories, price, stock_qty, lowest_sefaz_price, best_sefaz_store, notes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-            [
-              String(item.id),
-              item.barcode || '',
-              item.name || '',
-              item.brand || '',
-              item.imageUrl || '',
-              item.quantity || '',
-              item.categories || '',
-              Number(item.price) || 0,
-              Number(item.stockQty ?? 1) || 0,
-              item.lowestSefazPrice !== null && item.lowestSefazPrice !== undefined ? Number(item.lowestSefazPrice) : null,
-              item.bestSefazStore || '',
-              item.notes || '',
-              item.createdAt || now,
-              item.updatedAt || now,
-            ]
-          );
-        }
-      });
-    } catch (err) {
-      // mantém estado em memória e AsyncStorage mesmo se transação falhar
+      serialized = JSON.stringify(snapshot);
+    } catch (e) {
+      return;
     }
+    try {
+      await AsyncStorage.setItem(STORAGE_KEY, serialized);
+    } catch (e) {
+      // fallback silencioso
+    }
+    const db = await openNativeSqlite();
+    if (db) {
+      try {
+        await db.runAsync(
+          'INSERT OR REPLACE INTO app_kv (key, val, updated_at) VALUES (?, ?, ?)',
+          [STORAGE_KEY, serialized, Date.now()]
+        );
+      } catch (err) {
+        // mantém estado em memória e AsyncStorage
+      }
+    }
+  };
+
+  persistQueue = persistQueue.then(run, run);
+  return persistQueue;
+}
+
+function scheduleDiskPersist(delayMs = 150) {
+  persistDirty = true;
+  if (persistTimer) clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    flushDiskPersist();
+  }, Math.max(0, Number(delayMs) || 150));
+}
+
+async function persistState(nextState, options = {}) {
+  appState = nextState;
+  invalidateInventoryIndexes();
+  notifyListeners();
+  registerBackgroundFlushListener();
+
+  if (options.immediate) {
+    persistDirty = true;
+    await flushDiskPersist();
+  } else {
+    scheduleDiskPersist(options.delayMs ?? 150);
   }
 }
 
@@ -416,7 +261,6 @@ export async function initDatabase() {
       appState = createInitialAppState();
     }
     initialized = true;
-    loadInventoryAutoBackupConfig().catch(() => {});
     notifyListeners();
     return appState;
   })();
@@ -993,6 +837,28 @@ export const databaseService = {
     await persistState({ ...appState, prices: nextPrices, purchases });
   },
 
+  async deletePurchase(purchaseId) {
+    const targetId = String(purchaseId);
+    const purchases = (appState.purchases || []).filter((p) => String(p.id) !== targetId);
+    await persistState({ ...appState, purchases }, { immediate: true });
+  },
+
+  async deletePurchases(ids = []) {
+    const idSet = new Set(Array.from(ids || []).map((id) => String(id)));
+    if (idSet.size === 0) return { deletedCount: 0, remainingCount: (appState.purchases || []).length };
+    const before = (appState.purchases || []).length;
+    const purchases = (appState.purchases || []).filter((p) => !idSet.has(String(p.id)));
+    const deletedCount = before - purchases.length;
+    if (deletedCount > 0) {
+      await persistState({ ...appState, purchases }, { immediate: true });
+    }
+    return { deletedCount, remainingCount: purchases.length };
+  },
+
+  async clearAllPurchases() {
+    await persistState({ ...appState, purchases: [] }, { immediate: true });
+  },
+
   async updateSettings(patch) {
     await persistState({
       ...appState,
@@ -1238,12 +1104,37 @@ export const databaseService = {
   },
 
   async applyScrapedPrices(entries) {
+    if (!Array.isArray(entries) || entries.length === 0) return 0;
     let count = 0;
     const now = Date.now();
-    let prices = [...appState.prices];
-    let customProducts = [...(appState.customProducts || [])];
-    let stores = [...appState.stores];
+    const prices = [...appState.prices];
+    const customProducts = [...(appState.customProducts || [])];
+    const stores = [...appState.stores];
     const uLoc = appState.settings?.userLocation;
+
+    // Índices O(1) para evitar varreduras lineares O(N*M) e Math.max(...spread)
+    let maxPriceId = 0;
+    const priceIndexByKey = new Map();
+    for (let i = 0; i < prices.length; i++) {
+      const p = prices[i];
+      if (!p) continue;
+      if (Number(p.id) > maxPriceId) maxPriceId = Number(p.id);
+      priceIndexByKey.set(`${p.productId}_${p.storeId}`, i);
+    }
+
+    let maxCustomId = 900000;
+    const customIndexByNormName = new Map();
+    for (let i = 0; i < customProducts.length; i++) {
+      const c = customProducts[i];
+      if (!c) continue;
+      if (Number(c.id) > maxCustomId) maxCustomId = Number(c.id);
+      const norm = c.normName || normalizeText(c.name);
+      if (norm && !customIndexByNormName.has(norm)) {
+        customIndexByNormName.set(norm, i);
+      }
+    }
+
+    const newlyAddedPrices = [];
 
     for (const entry of entries) {
       let targetProductId = entry.productId;
@@ -1260,9 +1151,10 @@ export const databaseService = {
       }
 
       if (!targetProductId && entry.productName) {
-        const existingIdx = customProducts.findIndex(
-          (c) => normalizeText(c.name) === normalizeText(entry.productName)
-        );
+        const normName = normalizeText(entry.productName);
+        const existingIdx = customIndexByNormName.has(normName)
+          ? customIndexByNormName.get(normName)
+          : -1;
         if (existingIdx >= 0) {
           targetProductId = customProducts[existingIdx].id;
           if ((entry.imageUrl && !customProducts[existingIdx].imageUrl) || (entry.brand && !customProducts[existingIdx].brand)) {
@@ -1273,15 +1165,15 @@ export const databaseService = {
             };
           }
         } else {
-          const nextProdId = Math.max(900000, ...customProducts.map((p) => p.id)) + 1;
+          maxCustomId += 1;
           const newProd = {
-            id: nextProdId,
+            id: maxCustomId,
             type: 0,
             barcode: entry.barcode || null,
             hashedBarcode: entry.barcode ? hashBarcodeBoaLista(entry.barcode) : null,
             name: entry.productName.trim(),
             sourceName: entry.productName.trim(),
-            normName: normalizeText(entry.productName),
+            normName,
             unitId: 4,
             unitAbbr: entry.unitAbbr || 'un',
             pricingQty: 1,
@@ -1291,7 +1183,8 @@ export const databaseService = {
             brand: entry.brand || null,
             isCustom: true,
           };
-          customProducts.unshift(newProd);
+          customProducts.push(newProd);
+          if (normName) customIndexByNormName.set(normName, customProducts.length - 1);
           targetProductId = newProd.id;
         }
       }
@@ -1299,9 +1192,8 @@ export const databaseService = {
       const resolvedStoreId = this.ensureStoreIdInMemory(stores, entry, uLoc);
       if (!targetProductId || !resolvedStoreId || !(entry.value > 0)) continue;
 
-      const idx = prices.findIndex(
-        (p) => p.productId === targetProductId && p.storeId === resolvedStoreId
-      );
+      const key = `${targetProductId}_${resolvedStoreId}`;
+      const idx = priceIndexByKey.has(key) ? priceIndexByKey.get(key) : -1;
       if (idx >= 0) {
         prices[idx] = {
           ...prices[idx],
@@ -1318,9 +1210,9 @@ export const databaseService = {
           updatedAt: now,
         };
       } else {
-        const nextPriceId = Math.max(0, ...prices.map((p) => p.id)) + 1;
-        prices.unshift({
-          id: nextPriceId,
+        maxPriceId += 1;
+        newlyAddedPrices.push({
+          id: maxPriceId,
           productId: targetProductId,
           storeId: resolvedStoreId,
           value: Number(entry.value),
@@ -1335,15 +1227,29 @@ export const databaseService = {
           storeAddress: entry.storeAddress || null,
           updatedAt: now,
         });
+        priceIndexByKey.set(key, -2); // evita duplicar no mesmo lote
       }
       count++;
+    }
+
+    let finalPrices = newlyAddedPrices.length > 0 ? [...newlyAddedPrices.reverse(), ...prices] : prices;
+    // Evita crescimento infinito de preços auto-raspados (preserva preços do usuário e ofertas seed)
+    const MAX_AUTO_SCRAPED_PRICES = 1200;
+    if (finalPrices.length > MAX_AUTO_SCRAPED_PRICES + 200) {
+      let autoKept = 0;
+      finalPrices = finalPrices.filter((p) => {
+        if (!p) return false;
+        if (p.source === 'user' || p.source === 'boalista' || p.source === 'deal') return true;
+        autoKept += 1;
+        return autoKept <= MAX_AUTO_SCRAPED_PRICES;
+      });
     }
 
     await persistState({
       ...appState,
       stores,
       customProducts,
-      prices,
+      prices: finalPrices,
       settings: { ...appState.settings, lastScrapeAt: now },
     });
     return count;
@@ -1358,9 +1264,15 @@ export const databaseService = {
     const cleanKey = String(data?.accessKey || '').replace(/\D/g, '');
     const invoices = [...(appState.invoices || [])];
     const items = Array.isArray(data?.items) ? data.items : [];
-    const existingIdx = cleanKey
-      ? invoices.findIndex((i) => i.accessKey === cleanKey && cleanKey.length === 44)
-      : -1;
+    const existingByKey =
+      cleanKey.length === 44
+        ? invoices.findIndex((i) => i.accessKey === cleanKey)
+        : -1;
+    const existingById =
+      existingByKey < 0 && data?.id
+        ? invoices.findIndex((i) => String(i.id) === String(data.id))
+        : -1;
+    const existingIdx = existingByKey >= 0 ? existingByKey : existingById;
 
     const record = {
       id: existingIdx >= 0 ? invoices[existingIdx].id : (data?.id || `nf_${now}_${Math.floor(Math.random() * 1000)}`),
@@ -1381,7 +1293,7 @@ export const databaseService = {
       paymentMethod: String(data?.paymentMethod || 'Não informado').trim(),
       category: String(data?.category || 'Supermercado').trim(),
       items,
-      itemsCount: Number(data?.itemsCount) || items.length,
+      itemsCount: Math.max(items.length, Number(data?.itemsCount) || 0),
       qrUrl: String(data?.qrUrl || '').trim(),
       notes: String(data?.notes || '').trim(),
       sourceStatus: data?.sourceStatus || 'manual',
@@ -1419,18 +1331,20 @@ export const databaseService = {
   getInventoryItemByBarcode(rawBarcode) {
     const clean = normalizeBarcode(rawBarcode);
     if (!clean) return null;
-    return (
-      (appState.inventory || []).find(
-        (it) => normalizeBarcode(it?.barcode) === clean
-      ) || null
-    );
+    ensureInventoryIndexes();
+    return invBarcodeMap.get(clean) || null;
+  },
+
+  async flushPendingWrites() {
+    await flushDiskPersist();
   },
 
   async saveInventoryItem(itemInput = {}) {
     const now = Date.now();
     const cleanBar = normalizeBarcode(itemInput.barcode || '');
+    ensureInventoryIndexes();
     const previousItem = itemInput.id
-      ? (appState.inventory || []).find((it) => it.id === itemInput.id) || null
+      ? invIdMap.get(String(itemInput.id)) || null
       : null;
     const previousBarcode = previousItem?.barcode || '';
 
@@ -1452,20 +1366,26 @@ export const databaseService = {
 
     const { record, inventory } = res;
 
-    // Fonte única de verdade: sempre sincroniza inventory -> customProducts (recalculando normName) -> shoplists
-    let customProducts = [...(appState.customProducts || [])];
-    let shoplists = [...(appState.shoplists || [])];
+    // Fonte única de verdade: sincroniza inventory -> customProducts -> shoplists
+    // Mantém referências originais quando nada mudou para evitar re-render de outras abas!
+    let nextState = { ...appState, inventory };
     if (record.barcode) {
       const syncRes = syncCatalogAndListsWithInventoryItem(
-        { ...appState, customProducts, shoplists },
+        appState,
         record,
         previousBarcode
       );
-      customProducts = syncRes.customProducts;
-      shoplists = syncRes.shoplists;
+      if (syncRes.synced) {
+        nextState = {
+          ...appState,
+          inventory,
+          customProducts: syncRes.customProducts,
+          shoplists: syncRes.shoplists,
+        };
+      }
     }
 
-    await persistState({ ...appState, inventory, customProducts, shoplists });
+    await persistState(nextState);
     return {
       ok: true,
       duplicate: false,
@@ -1571,100 +1491,29 @@ export const databaseService = {
     await persistState({ ...appState, inventory });
   },
 
+  async deleteInventoryItems(ids = []) {
+    const res = removeInventoryItemsByIds(appState.inventory || [], ids);
+    if (res.deletedCount > 0) {
+      await persistState({ ...appState, inventory: res.inventory });
+    }
+    return {
+      deletedCount: res.deletedCount,
+      remainingCount: res.remainingCount,
+    };
+  },
+
   async clearAllInventory() {
     await persistState({ ...appState, inventory: [] });
   },
 
-  async importInventoryFromJson(rawJsonOrObj, mode = 'merge', options = {}) {
-    const parsed = parseInventoryJsonPayload(rawJsonOrObj);
-    if (!parsed.ok) return parsed;
-
-    const now = Date.now();
-    const toTs = (val, fallback) => {
-      if (typeof val === 'number' && Number.isFinite(val) && val > 0) return Math.round(val);
-      if (typeof val === 'string' && val.trim()) {
-        const ms = Date.parse(val);
-        if (Number.isFinite(ms) && ms > 0) return Math.round(ms);
-      }
-      return fallback;
-    };
-
-    const normalizedIncoming = parsed.items.map((it, idx) => {
-      const cleanBar = normalizeBarcode(it.barcode || '');
-      const priceNum = Number(it.price);
-      const price = Number.isFinite(priceNum) && priceNum >= 0 ? Number(priceNum.toFixed(2)) : 0;
-      const qtyNum = Number(it.stockQty ?? 1);
-      const stockQty = Number.isFinite(qtyNum) ? Math.max(0, Math.round(qtyNum)) : 1;
-      const sefazNum = Number(it.lowestSefazPrice);
-      const lowestSefazPrice =
-        it.lowestSefazPrice !== null &&
-        it.lowestSefazPrice !== undefined &&
-        it.lowestSefazPrice !== '' &&
-        Number.isFinite(sefazNum) &&
-        sefazNum > 0
-          ? Number(sefazNum.toFixed(2))
-          : null;
-      const name = String(it.name || '').trim() || (cleanBar ? `Produto ${cleanBar}` : `Item ${idx + 1}`);
-      return {
-        id: it.id ? String(it.id) : `inv_${now}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
-        barcode: cleanBar,
-        name,
-        sourceName: it.sourceName ? String(it.sourceName).trim() : name,
-        brand: String(it.brand || '').trim(),
-        quantity: String(it.quantity || '').trim(),
-        categories: String(it.category || it.categories || 'Mercearia').trim() || 'Mercearia',
-        price,
-        stockQty,
-        lowestSefazPrice,
-        bestSefazStore: String(it.bestSefazStore || '').trim(),
-        bestSefazAddress: String(it.bestSefazAddress || '').trim(),
-        imageUrl: it.imageUrl ? String(it.imageUrl).trim() : null,
-        notes: String(it.notes || '').trim(),
-        createdAt: toTs(it.createdAt, now),
-        updatedAt: toTs(it.updatedAt, now),
-      };
-    });
-
-    let nextInventory = [];
-    let added = 0;
-    let skipped = 0;
-
-    if (mode === 'replace') {
-      nextInventory = normalizedIncoming;
-      added = normalizedIncoming.length;
-    } else {
-      nextInventory = [...(appState.inventory || [])];
-      const existingBarcodes = new Set(
-        nextInventory.map((it) => normalizeBarcode(it?.barcode || '')).filter(Boolean)
-      );
-      const existingIds = new Set(nextInventory.map((it) => String(it?.id || '')).filter(Boolean));
-      const existingNames = new Set(
-        nextInventory
-          .filter((it) => !normalizeBarcode(it?.barcode || ''))
-          .map((it) => normalizeText(it?.name || ''))
-          .filter(Boolean)
-      );
-
-      for (const item of normalizedIncoming) {
-        const dupByBar = item.barcode && existingBarcodes.has(item.barcode);
-        const dupById = item.id && existingIds.has(item.id);
-        const dupByName = !item.barcode && existingNames.has(normalizeText(item.name));
-        if (dupByBar || dupById || dupByName) {
-          skipped += 1;
-          continue;
-        }
-        nextInventory.push(item);
-        if (item.barcode) existingBarcodes.add(item.barcode);
-        if (item.id) existingIds.add(item.id);
-        if (!item.barcode) existingNames.add(normalizeText(item.name));
-        added += 1;
-      }
-    }
+  async importInventoryJsonSmart(rawJsonOrObj) {
+    const res = mergeImportedInventoryItems(appState.inventory || [], rawJsonOrObj, Date.now());
+    if (!res.ok) return res;
 
     let customProducts = [...(appState.customProducts || [])];
     let shoplists = [...(appState.shoplists || [])];
-    for (const record of nextInventory) {
-      if (record.barcode) {
+    for (const record of res.changedRecords || []) {
+      if (record?.barcode) {
         const syncRes = syncCatalogAndListsWithInventoryItem(
           { ...appState, customProducts, shoplists },
           record,
@@ -1675,16 +1524,22 @@ export const databaseService = {
       }
     }
 
-    await persistState(
-      { ...appState, inventory: nextInventory, customProducts, shoplists },
-      { skipAutoBackup: Boolean(options?.skipAutoBackup) }
-    );
+    if (res.added > 0 || res.updated > 0) {
+      await persistState({
+        ...appState,
+        inventory: res.inventory,
+        customProducts,
+        shoplists,
+      });
+    }
+
     return {
       ok: true,
-      mode: mode === 'replace' ? 'replace' : 'merge',
-      added,
-      skipped,
-      total: nextInventory.length,
+      added: res.added,
+      updated: res.updated,
+      unchanged: res.unchanged,
+      invalidSkipped: res.invalidSkipped,
+      total: res.total,
     };
   },
 

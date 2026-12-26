@@ -16,7 +16,13 @@ import {
 } from './invoiceService';
 
 const UNIT_TOKEN_RE =
-  /^(?:UN|UND\d*|UNID|PC|P[ÇC]|PCA|CX|CXA\d*|FD|PCT|DP|KG|G|GR|LT|L|ML|DZ|SC|FR|BD|PT|GL|TB|TR|CT|RL|MT|M|PAR|KIT)$/i;
+  /^(?:UN|UND\d*|UNID|UM|U\.?N|PC|P[ÇC]|PCA|CX|CXA\d*|FD|PCT|DP|KG|G|GR|LT|L|ML|DZ|SC|FR|BD|PT|GL|TB|TR|CT|RL|MT|M|PAR|KIT)\.?$/i;
+
+const UNIT_INLINE_SPLIT_RE =
+  /\b(\d+(?:[.,]\d+)?)(UN|UND\d*|UNID|PC|P[ÇC]|CX|FD|PCT|DZ|SC|KIT)(?=\s*(?:[xX×*]|\d))/gi;
+
+const UNIT_PREFIX_SPLIT_RE =
+  /\b(UN|UND|UNID|PC|P[ÇC]|CX|FD|PCT|KG|LT)(\d+[.,]\d+)\b/gi;
 
 const BOILERPLATE_LINE_RE =
   /(?:VALOR\s+TOTAL|SUB\s*TOTAL|TOTAL\s+A\s+PAGAR|TOTAL\s+DOS\s+PRODUTOS|DESCONTO|TROCO|ICMS|IPI|PIS\b|COFINS|FRETE|SEGURO|BASE\s+DE\s+C[AÁ]LC|TRIBUTOS|CHAVE\s+DE\s+ACESSO|PROTOCOLO|DESTINAT[AÁ]RIO|EMITENTE|TRANSPORTADOR|DADOS\s+ADICIONAIS|NATUREZA\s+DA\s+OPERA|CONSULTA\s+DE\s+AUTENTICIDADE|FORMA\s+DE\s+PAGAMENTO|PAGAMENTO|DINHEIRO|CART[AÃ]O|PIX\b|QTD\.?\s*TOTAL|RECEBEMOS\s+DE|DOCUMENTO\s+AUXILIAR|NOTA\s+FISCAL|INSCRI[CÇ][AÃ]O\s+ESTADUAL|CNPJ\b|CPF\b|NCM\/?SH|CFOP\b|CST\b|CSOSN|VL\.?\s*UNIT|V\.\s*TOTAL|DESCRI[CÇ][AÃ]O\s+DO\s+PROD|C[OÓ]D\.?\s*PROD|OUTRAS\s+DESP|RESERVADO\s+AO\s+FISCO|INFORMA[CÇ][OÕ]ES\s+COMPLEMENTARES|DATA\s+DA\s+EMISS|DATA\s+DO\s+RECEB|IDENTIFICA[CÇ][AÃ]O\s+E\s+ASSINATURA|DIGEST\s+VALUE|AUTORIZA[CÇ][AÃ]O\s+DE\s+USO)/i;
@@ -259,7 +265,12 @@ function extractPayment(fullText) {
 }
 
 function splitRowIntoTokens(line) {
-  return String(line || '')
+  const prepped = String(line || '')
+    .replace(/(\d)\s*,\s*(\d{2,4})\b/g, '$1,$2')
+    .replace(UNIT_INLINE_SPLIT_RE, '$1 $2')
+    .replace(UNIT_PREFIX_SPLIT_RE, '$1 $2')
+    .replace(/(\d)([xX×*])(\d)/g, '$1 $2 $3');
+  return prepped
     .trim()
     .split(/\s+/)
     .filter(Boolean);
@@ -267,6 +278,33 @@ function splitRowIntoTokens(line) {
 
 function isNumericToken(tok) {
   return /^(?:R\$)?\d[\d.,]*$/i.test(String(tok || '').trim());
+}
+
+/**
+ * Converte token numérico de OCR considerando que o ML Kit frequentemente lê
+ * vírgula decimal como ponto em quantidades de 3 casas (ex.: "1.000" -> 1,000 e não 1000).
+ */
+function parseOcrTokenNumber(tok) {
+  const s = String(tok || '').replace(/^R\$/i, '').trim();
+  if (!s) return null;
+  if (/^\d{1,3}\.\d{3}$/.test(s)) {
+    const asDecimal = Number(s);
+    const asInt = Number(s.replace(/\./g, ''));
+    return {
+      primary: asDecimal,
+      alt: asInt,
+      raw: s,
+    };
+  }
+  const v = parseBrDecimal(s);
+  if (v === null) return null;
+  return { primary: v, alt: null, raw: s };
+}
+
+function normalizeUnitToken(tok) {
+  const clean = String(tok || '').replace(/\.+$/g, '').toUpperCase();
+  if (clean === 'UM' || clean === 'U.N') return 'UN';
+  return clean || 'UN';
 }
 
 function stripLeadingIndexAndCode(descRaw) {
@@ -295,38 +333,87 @@ function stripLeadingIndexAndCode(descRaw) {
 }
 
 function pickQtyUnitTotal(numsAfterUnit) {
-  const vals = numsAfterUnit.filter((n) => Number.isFinite(n) && n > 0);
-  if (vals.length >= 3) {
-    // Prioriza o primeiro trio (qty, unitPrice, total) cuja multiplicação bate
-    for (let i = 0; i <= vals.length - 3; i++) {
-      const q = vals[i];
-      const u = vals[i + 1];
-      const t = vals[i + 2];
-      const tol = Math.max(0.06, t * 0.03);
-      if (Math.abs(q * u - t) <= tol) {
-        return { qty: q, unitPrice: Number(u.toFixed(2)), total: Number(t.toFixed(2)) };
+  const entries = (Array.isArray(numsAfterUnit) ? numsAfterUnit : [])
+    .map((n) => (typeof n === 'number' ? { primary: n, alt: null } : n))
+    .filter((e) => e && Number.isFinite(e.primary) && e.primary > 0);
+  if (entries.length >= 3) {
+    // Prioriza o primeiro trio (qty, unitPrice, total) cuja multiplicação bate (testando decimal vs milhar)
+    for (let i = 0; i <= entries.length - 3; i++) {
+      const qCands = entries[i].alt ? [entries[i].primary, entries[i].alt] : [entries[i].primary];
+      const uCands = entries[i + 1].alt ? [entries[i + 1].primary, entries[i + 1].alt] : [entries[i + 1].primary];
+      const tCands = entries[i + 2].alt ? [entries[i + 2].primary, entries[i + 2].alt] : [entries[i + 2].primary];
+      for (const q of qCands) {
+        for (const u of uCands) {
+          for (const t of tCands) {
+            const tol = Math.max(0.06, t * 0.035);
+            if (Math.abs(q * u - t) <= tol) {
+              return { qty: q, unitPrice: Number(u.toFixed(2)), total: Number(t.toFixed(2)), mathMatched: true };
+            }
+          }
+        }
       }
     }
-    const q = vals[0];
-    const u = vals[1];
-    const t = vals[2];
-    return { qty: q, unitPrice: Number(u.toFixed(2)), total: Number(t.toFixed(2)) };
+    const q = entries[0].primary;
+    const u = entries[1].primary;
+    const t = entries[2].primary;
+    return { qty: q, unitPrice: Number(u.toFixed(2)), total: Number(t.toFixed(2)), mathMatched: false };
   }
-  if (vals.length === 2) {
-    const a = vals[0];
-    const b = vals[1];
+  if (entries.length === 2) {
+    const a = entries[0].primary;
+    const b = entries[1].primary;
     if (Math.abs(a - b) < 0.01) {
-      return { qty: 1, unitPrice: Number(a.toFixed(2)), total: Number(b.toFixed(2)) };
+      return { qty: 1, unitPrice: Number(a.toFixed(2)), total: Number(b.toFixed(2)), mathMatched: true };
     }
     if (a < 200 && b >= a) {
-      return { qty: a, unitPrice: Number((b / a).toFixed(2)), total: Number(b.toFixed(2)) };
+      return { qty: a, unitPrice: Number((b / a).toFixed(2)), total: Number(b.toFixed(2)), mathMatched: false };
     }
-    return { qty: 1, unitPrice: Number(a.toFixed(2)), total: Number(b.toFixed(2)) };
+    return { qty: 1, unitPrice: Number(a.toFixed(2)), total: Number(b.toFixed(2)), mathMatched: false };
   }
-  if (vals.length === 1) {
-    return { qty: 1, unitPrice: Number(vals[0].toFixed(2)), total: Number(vals[0].toFixed(2)) };
+  if (entries.length === 1) {
+    return {
+      qty: 1,
+      unitPrice: Number(entries[0].primary.toFixed(2)),
+      total: Number(entries[0].primary.toFixed(2)),
+      mathMatched: false,
+    };
   }
   return null;
+}
+
+function extractNumbersFromTokens(tokens) {
+  const nums = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.toUpperCase() === 'R$' && tokens[i + 1] && isNumericToken(tokens[i + 1])) {
+      const parsed = parseOcrTokenNumber(tokens[i + 1]);
+      if (parsed) nums.push(parsed);
+      i++;
+      continue;
+    }
+    if (isNumericToken(tok)) {
+      const parsed = parseOcrTokenNumber(tok);
+      if (parsed) nums.push(parsed);
+    }
+  }
+  return nums;
+}
+
+function stripTrailingFiscalTokens(beforeTokens) {
+  const out = [...beforeTokens];
+  while (out.length > 1) {
+    const tail = out[out.length - 1];
+    if (
+      /^\d{8}$/.test(tail) ||
+      /^[1-7]\d{3}$/.test(tail) ||
+      /^\d{3,4}$/.test(tail) ||
+      /^(?:NCM|CFOP|CST|CSOSN)$/i.test(tail)
+    ) {
+      out.pop();
+    } else {
+      break;
+    }
+  }
+  return out;
 }
 
 function parseDanfeTableRow(line) {
@@ -334,7 +421,7 @@ function parseDanfeTableRow(line) {
   const tokens = splitRowIntoTokens(line);
   if (tokens.length < 4) return null;
 
-  // Procura o token de unidade mais à direita que tenha números válidos depois dele
+  // 1) Procura o token de unidade mais à direita que tenha números válidos depois dele
   let unitIdx = -1;
   for (let i = tokens.length - 2; i >= 1; i--) {
     if (UNIT_TOKEN_RE.test(tokens[i])) {
@@ -345,66 +432,187 @@ function parseDanfeTableRow(line) {
       }
     }
   }
-  if (unitIdx < 1) return null;
 
-  const unit = tokens[unitIdx].toUpperCase();
-  const afterTokens = tokens.slice(unitIdx + 1);
-  const numsAfter = [];
-  for (let i = 0; i < afterTokens.length; i++) {
-    const tok = afterTokens[i];
-    if (tok.toUpperCase() === 'R$' && afterTokens[i + 1] && isNumericToken(afterTokens[i + 1])) {
-      const v = parseBrDecimal(afterTokens[i + 1]);
-      if (v !== null) numsAfter.push(v);
-      i++;
-      continue;
-    }
-    if (isNumericToken(tok)) {
-      const v = parseBrDecimal(tok);
-      if (v !== null) numsAfter.push(v);
+  if (unitIdx >= 1) {
+    const unit = normalizeUnitToken(tokens[unitIdx]);
+    const numsAfter = extractNumbersFromTokens(tokens.slice(unitIdx + 1));
+    const math = pickQtyUnitTotal(numsAfter);
+    if (math && math.total > 0) {
+      const beforeTokens = stripTrailingFiscalTokens(tokens.slice(0, unitIdx));
+      const rawDesc = beforeTokens.join(' ');
+      if (/[A-Za-zÀ-ÿ]{3,}/.test(rawDesc)) {
+        const { code, name } = stripLeadingIndexAndCode(rawDesc);
+        if (name.length >= 3 && !BOILERPLATE_LINE_RE.test(name)) {
+          return {
+            code,
+            name,
+            unit,
+            qty: math.qty,
+            unitPrice: math.unitPrice,
+            total: math.total,
+          };
+        }
+      }
     }
   }
 
-  const math = pickQtyUnitTotal(numsAfter);
-  if (!math || math.total <= 0) return null;
-
-  // Remove colunas fiscais finais antes da unidade (NCM 8 dígitos, CFOP 4 dígitos 1-7xxx, CST 3 dígitos)
-  const beforeTokens = tokens.slice(0, unitIdx);
-  while (beforeTokens.length > 1) {
-    const tail = beforeTokens[beforeTokens.length - 1];
-    if (/^\d{8}$/.test(tail) || /^[1-7]\d{3}$/.test(tail) || /^\d{3}$/.test(tail)) {
-      beforeTokens.pop();
+  // 2) Fallback DANFE A4 quando o OCR engoliu ou distorceu a coluna UN (ex.: "LN", "1N"):
+  //    localiza um trio numérico no final da linha cuja multiplicação qty * unitPrice ≈ total bate!
+  let tailStart = tokens.length;
+  const tailNumIndices = [];
+  for (let i = tokens.length - 1; i >= 1; i--) {
+    const tok = tokens[i];
+    if (isNumericToken(tok) || tok.toUpperCase() === 'R$') {
+      tailStart = i;
+      if (isNumericToken(tok)) tailNumIndices.unshift(i);
+    } else if (tailNumIndices.length >= 3) {
+      break;
+    } else if (/^[A-Za-z0-9.]{1,3}$/.test(tok) && tailNumIndices.length >= 2) {
+      // Possível token de unidade distorcido pelo OCR entre colunas fiscais e números
+      tailStart = i;
+      break;
     } else {
       break;
     }
   }
 
-  const rawDesc = beforeTokens.join(' ');
-  if (!/[A-Za-zÀ-ÿ]{3,}/.test(rawDesc)) return null;
-  const { code, name } = stripLeadingIndexAndCode(rawDesc);
-  if (name.length < 3 || BOILERPLATE_LINE_RE.test(name)) return null;
+  if (tailNumIndices.length >= 3 && tailStart >= 1) {
+    const nums = extractNumbersFromTokens(tokens.slice(tailStart));
+    const math = pickQtyUnitTotal(nums);
+    if (math && math.mathMatched && math.total > 0 && math.qty <= 9999 && math.total <= 100000) {
+      const beforeTokens = stripTrailingFiscalTokens(tokens.slice(0, tailStart));
+      const rawDesc = beforeTokens.join(' ');
+      if (/[A-Za-zÀ-ÿ]{3,}/.test(rawDesc)) {
+        const { code, name } = stripLeadingIndexAndCode(rawDesc);
+        if (name.length >= 3 && !BOILERPLATE_LINE_RE.test(name)) {
+          return {
+            code,
+            name,
+            unit: 'UN',
+            qty: math.qty,
+            unitPrice: math.unitPrice,
+            total: math.total,
+          };
+        }
+      }
+    }
+  }
 
-  return {
-    code,
-    name,
-    unit,
-    qty: math.qty,
-    unitPrice: math.unitPrice,
-    total: math.total,
-  };
+  return null;
 }
 
 function parseThermalTwoLineQty(line) {
-  const m = String(line || '').match(
-    /(\d[\d.,]*)\s*(UN|UND\d*|UNID|PC|P[ÇC]|CX|CXA\d*|FD|PCT|DP|KG|G|GR|LT|L|ML|DZ|SC|FR|BD|PT|GL|KIT)?\s*[xX×*]\s*(?:R\$\s*)?(\d[\d.,]*)(?:\s*[=:\s]\s*(?:R\$\s*)?(\d[\d.,]*))?/i
+  const src = String(line || '').replace(/(\d)\s*,\s*(\d{2,4})\b/g, '$1,$2').trim();
+  if (!src) return null;
+
+  // Formato 1: "2 UN x 8,49  16,98" ou "2,000 x 8,49 = 16,98"
+  const m = src.match(
+    /(\d[\d.,]*)\s*(UN|UND\d*|UNID|UM|PC|P[ÇC]|CX|CXA\d*|FD|PCT|DP|KG|G|GR|LT|L|ML|DZ|SC|FR|BD|PT|GL|KIT)?\.?\s*[xX×*]\s*(?:R\$\s*)?(\d[\d.,]*)(?:\s*[=:\s]\s*(?:R\$\s*)?(\d[\d.,]*))?/i
+  );
+  if (m) {
+    const qParsed = parseOcrTokenNumber(m[1]);
+    const uParsed = parseOcrTokenNumber(m[3]);
+    const tParsed = m[4] ? parseOcrTokenNumber(m[4]) : null;
+    const qty = qParsed?.primary || null;
+    const unit = normalizeUnitToken(m[2] || 'UN');
+    const unitPrice = uParsed?.primary || null;
+    const totalParsed = tParsed?.primary || null;
+    if (qty && qty > 0 && unitPrice && unitPrice > 0) {
+      const total =
+        totalParsed && totalParsed > 0
+          ? Number(totalParsed.toFixed(2))
+          : Number((qty * unitPrice).toFixed(2));
+      return { qty, unit, unitPrice: Number(unitPrice.toFixed(2)), total };
+    }
+  }
+
+  // Formato 2 (NFC-e rotulado): "Qtde.: 2 UN Vl. Unit.: 8,49 Vl. Total: 16,98"
+  const labeled = src.match(
+    /(?:QTD[E.]*|QUANT\.?)\s*:?\s*(\d[\d.,]*)\s*(?:UN|UND\d*|UNID|PC|CX|KG|G|LT|L|ML|PCT|FD)?\.?.*?(?:VL\.?\s*UNIT\.?|V\.?\s*UNIT\.?|UNIT\.?)\s*:?\s*(?:R\$\s*)?(\d[\d.,]*)(?:.*?(?:VL\.?\s*TOTAL|V\.?\s*TOTAL|TOTAL)\s*:?\s*(?:R\$\s*)?(\d[\d.,]*))?/i
+  );
+  if (labeled) {
+    const qty = parseOcrTokenNumber(labeled[1])?.primary;
+    const unitPrice = parseOcrTokenNumber(labeled[2])?.primary;
+    const totalParsed = labeled[3] ? parseOcrTokenNumber(labeled[3])?.primary : null;
+    if (qty && qty > 0 && unitPrice && unitPrice > 0) {
+      const unitMatch = src.match(/\b(UN|UND\d*|UNID|PC|P[ÇC]|CX|FD|PCT|KG|G|LT|L|ML)\b/i);
+      const total =
+        totalParsed && totalParsed > 0
+          ? Number(totalParsed.toFixed(2))
+          : Number((qty * unitPrice).toFixed(2));
+      return {
+        qty,
+        unit: normalizeUnitToken(unitMatch ? unitMatch[1] : 'UN'),
+        unitPrice: Number(unitPrice.toFixed(2)),
+        total,
+      };
+    }
+  }
+
+  // Formato 3 (linha somente numérica/fiscal sob a descrição, sem "x"):
+  // ex.: "22021000 060 5405 UN 2,0000 8,4900 16,98" ou "2,000 UN 8,49 16,98" ou "2,00 8,49 16,98"
+  const tokens = splitRowIntoTokens(src);
+  const wordTokens = tokens.filter(
+    (t) => /[A-Za-zÀ-ÿ]{3,}/.test(t) && !UNIT_TOKEN_RE.test(t) && !/^(?:R\$|NCM|CFOP|CST|CSOSN)$/i.test(t)
+  );
+  if (wordTokens.length === 0 && tokens.length >= 2) {
+    let unit = 'UN';
+    let afterUnit = tokens;
+    const uIdx = tokens.findIndex((t) => UNIT_TOKEN_RE.test(t));
+    if (uIdx >= 0) {
+      unit = normalizeUnitToken(tokens[uIdx]);
+      // Pode ser "2,000 UN 8,49 16,98" (qtd antes de UN) ou "UN 2,000 8,49 16,98" (qtd depois de UN)
+      const afterNums = extractNumbersFromTokens(tokens.slice(uIdx + 1));
+      const beforeNums = extractNumbersFromTokens(stripTrailingFiscalTokens(tokens.slice(0, uIdx)));
+      if (afterNums.length >= 3) {
+        const math = pickQtyUnitTotal(afterNums);
+        if (math && math.total > 0) return { qty: math.qty, unit, unitPrice: math.unitPrice, total: math.total };
+      } else if (beforeNums.length >= 1 && afterNums.length >= 1) {
+        const combined = [beforeNums[beforeNums.length - 1], ...afterNums];
+        const math = pickQtyUnitTotal(combined);
+        if (math && math.total > 0) return { qty: math.qty, unit, unitPrice: math.unitPrice, total: math.total };
+      }
+      afterUnit = tokens.slice(uIdx + 1);
+    }
+    const nums = extractNumbersFromTokens(afterUnit);
+    if (nums.length >= 3) {
+      const math = pickQtyUnitTotal(nums);
+      if (math && math.mathMatched && math.total > 0) {
+        return { qty: math.qty, unit, unitPrice: math.unitPrice, total: math.total };
+      }
+    }
+  }
+
+  return null;
+}
+
+function parseSingleLineWithMultiplier(line) {
+  if (!line || BOILERPLATE_LINE_RE.test(line)) return null;
+  const src = String(line).replace(/(\d)\s*,\s*(\d{2,4})\b/g, '$1,$2');
+  const m = src.match(
+    /^(.{4,75}?)\s+(\d[\d.,]*)\s*(UN|UND\d*|UNID|UM|PC|P[ÇC]|CX|FD|PCT|KG|G|GR|LT|L|ML|DZ|SC|FR|BD|PT|GL|KIT)?\.?\s*[xX×*]\s*(?:R\$\s*)?(\d[\d.,]*)(?:\s*[=:\s]\s*(?:R\$\s*)?(\d[\d.,]*))?\s*$/i
   );
   if (!m) return null;
-  const qty = parseBrDecimal(m[1]);
-  const unit = (m[2] || 'UN').toUpperCase();
-  const unitPrice = parseBrDecimal(m[3]);
-  const totalParsed = m[4] ? parseBrDecimal(m[4]) : null;
+  const rawDesc = normalizeSpaces(m[1]);
+  if (!/[A-Za-zÀ-ÿ]{3,}/.test(rawDesc) || BOILERPLATE_LINE_RE.test(rawDesc)) return null;
+  const { code, name } = stripLeadingIndexAndCode(rawDesc);
+  if (name.length < 3) return null;
+  const qty = parseOcrTokenNumber(m[2])?.primary;
+  const unitPrice = parseOcrTokenNumber(m[4])?.primary;
+  const totalParsed = m[5] ? parseOcrTokenNumber(m[5])?.primary : null;
   if (!qty || qty <= 0 || !unitPrice || unitPrice <= 0) return null;
-  const total = totalParsed && totalParsed > 0 ? Number(totalParsed.toFixed(2)) : Number((qty * unitPrice).toFixed(2));
-  return { qty, unit, unitPrice: Number(unitPrice.toFixed(2)), total };
+  const total =
+    totalParsed && totalParsed > 0
+      ? Number(totalParsed.toFixed(2))
+      : Number((qty * unitPrice).toFixed(2));
+  return {
+    code,
+    name,
+    unit: normalizeUnitToken(m[3] || 'UN'),
+    qty,
+    unitPrice: Number(unitPrice.toFixed(2)),
+    total,
+  };
 }
 
 function parseFallbackSingleLine(line) {
@@ -465,12 +673,16 @@ export function parseInvoiceOcrResult(ocrInput) {
     const ln = lines[i];
     const next = lines[i + 1] || '';
 
-    // Cupom térmico 2 linhas: linha i tem descrição, linha i+1 tem "2 UN x 8,49  16,98"
+    // 1A) Cupom térmico / DANFE 2 linhas: linha i tem descrição, linha i+1 tem quantidades/preços
+    const nextIsSummary =
+      /(?:VALOR\s+TOTAL\s+DA\s+(?:NOTA|NFE|NF-?E)|TOTAL\s+A\s+PAGAR|SUB\s*TOTAL|QTD\.?\s*TOTAL|DESCONTO|TROCO|FORMA\s+DE\s+PAGAMENTO)/i.test(
+        next
+      );
     if (
       !BOILERPLATE_LINE_RE.test(ln) &&
       /[A-Za-zÀ-ÿ]{3,}/.test(ln) &&
       next &&
-      !BOILERPLATE_LINE_RE.test(next)
+      !nextIsSummary
     ) {
       const twoLineQty = parseThermalTwoLineQty(next);
       if (twoLineQty) {
@@ -492,11 +704,37 @@ export function parseInvoiceOcrResult(ocrInput) {
       }
     }
 
-    // DANFE A4 linha única com unidade + números
+    // 1B) Linha única com multiplicador explícito ("COCA COLA 2L 2 UN x 8,49 16,98")
+    const multSingle = parseSingleLineWithMultiplier(ln);
+    if (multSingle) {
+      items.push(multSingle);
+      usedLineIdx.add(i);
+      continue;
+    }
+
+    // 1C) DANFE A4 linha única com unidade + números (ou trio matemático validado)
     const tableItem = parseDanfeTableRow(ln);
     if (tableItem) {
       items.push(tableItem);
       usedLineIdx.add(i);
+      continue;
+    }
+
+    // 1D) Descrição quebrada em 2 linhas no DANFE A4 (linha i = descrição, linha i+1 = resto + colunas da tabela)
+    if (
+      !BOILERPLATE_LINE_RE.test(ln) &&
+      /[A-Za-zÀ-ÿ]{3,}/.test(ln) &&
+      next &&
+      !BOILERPLATE_LINE_RE.test(next)
+    ) {
+      const combined = parseDanfeTableRow(`${ln} ${next}`);
+      if (combined) {
+        items.push(combined);
+        usedLineIdx.add(i);
+        usedLineIdx.add(i + 1);
+        i++;
+        continue;
+      }
     }
   }
 
